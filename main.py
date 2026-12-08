@@ -17,7 +17,6 @@ except ImportError:
     imageio_ffmpeg = None
 
 from astrbot.api import star, logger
-from astrbot.api.star import StarTools
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.api.message_components import Plain, Image, Record, File
@@ -425,14 +424,73 @@ class NeteaseMusicAPI:
         return None
 
     async def download_audio(self, url: str, save_path: str) -> bool:
-        try:
-            async with self.session.get(url) as r:
-                if r.status == 200:
-                    with open(save_path, "wb") as f:
-                        f.write(await r.read())
-                    return True
-        except Exception as e:
-            logger.error(f"Netease Music plugin: Failed to download audio. Error: {e!s}")
+        """下载音频，失败时重试；避免大文件被全局 60 秒超时误杀。"""
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            ),
+            "Referer": "https://music.163.com/",
+            "Accept": "*/*",
+        }
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=300)
+        part_path = f"{save_path}.part"
+        last_error = "unknown error"
+
+        for attempt in range(1, 4):
+            try:
+                try:
+                    if os.path.exists(part_path):
+                        os.remove(part_path)
+                except OSError:
+                    pass
+                async with self.session.get(url, headers=headers, timeout=timeout) as r:
+                    if r.status != 200:
+                        last_error = f"HTTP {r.status}"
+                        logger.warning(
+                            f"Netease Music plugin: download audio attempt {attempt}/3 "
+                            f"failed: {last_error}"
+                        )
+                    else:
+                        with open(part_path, "wb") as f:
+                            async for chunk in r.content.iter_chunked(64 * 1024):
+                                if chunk:
+                                    f.write(chunk)
+                        if os.path.getsize(part_path) > 0:
+                            os.replace(part_path, save_path)
+                            return True
+                        last_error = "empty response"
+                        logger.warning(
+                            f"Netease Music plugin: download audio attempt {attempt}/3 "
+                            "failed: empty response"
+                        )
+            except asyncio.TimeoutError:
+                last_error = (
+                    f"timeout after {timeout.sock_read}s without audio data"
+                )
+                logger.warning(
+                    f"Netease Music plugin: download audio attempt {attempt}/3 "
+                    f"failed: {last_error}"
+                )
+            except Exception as e:
+                last_error = f"{type(e).__name__}: {e!r}"
+                logger.warning(
+                    f"Netease Music plugin: download audio attempt {attempt}/3 "
+                    f"failed: {last_error}"
+                )
+
+            try:
+                if os.path.exists(part_path):
+                    os.remove(part_path)
+            except OSError:
+                pass
+            if attempt < 3:
+                await asyncio.sleep(0.5 * attempt)
+
+        logger.error(
+            f"Netease Music plugin: Failed to download audio after 3 attempts: {last_error}"
+        )
         return False
 
 
@@ -472,11 +530,9 @@ class Main(star.Star):
 
         self._qr_task: Optional[asyncio.Task] = None
         self._qr_phase: str = "idle"
-
-        # 持久化数据统一放在 data/plugin_data/<plugin_name>，避免插件更新时丢失。
-        plugin_name = getattr(self, "name", None) or "astrbot_plugin_163music"
-        self._data_dir = StarTools.get_data_dir(plugin_name)
-        self._cookie_path = str(self._data_dir / "netease_login.json")
+        self._cookie_path = str(
+            star.StarTools.get_data_dir("astrbot_plugin_163music") / "netease_login.json"
+        )
         self._load_saved_cookie()
 
     # ---------- 配置读取（统一来自 _conf_schema.json 对应的配置项） ----------
@@ -998,7 +1054,7 @@ class Main(star.Star):
             "\n"
             "【小贴士】\n"
             "  · 点歌会同时发文件和语音；\n"
-            "    文件发不出去时，再补发网易云播放链接喵~\n"
+            "    文件发不出去时，只发语音并提示喵~\n"
             "  · 本喵默认叼「超清母带」级别的鱼，\n"
             "    项圈等级不够时自动换成当前能叼动\n"
             "    的最肥美的一条喵（VIP自动降级）\n"
@@ -2002,9 +2058,27 @@ class Main(star.Star):
                 "可能被群限制了，稍后再放本喵出门一趟好不好？ (=;ω;=)"
             )]))
 
+    async def _send_voice_record(self, event: AstrMessageEvent, wav_path: str) -> bool:
+        """发送语音；兼容 file:// URI 与本地路径两种组件写法。"""
+        for attempt in (1, 2):
+            try:
+                if attempt == 1:
+                    record_comp = Record.fromFileSystem(wav_path)
+                else:
+                    # 某些平台对 file:// URI 兼容性不佳，第二次直接用本地路径。
+                    record_comp = Record(file=wav_path, path=wav_path)
+                await event.send(MessageChain([record_comp]))
+                return True
+            except Exception as e:
+                logger.error(
+                    "Netease Music plugin: Failed to send Record "
+                    f"(attempt {attempt}): {type(e).__name__}: {e!r}"
+                )
+        return False
+
     async def _play_one_song(self, event: AstrMessageEvent, songs: List[Dict[str, Any]],
                              num: int) -> Dict[str, Any]:
-        """下载并发送一首歌的文件与语音。
+        """下载并发送一首歌；文件发送失败时改发语音并提示。
 
         返回 {"title", "recall", "note", "ok"}：recall 为需要稍后撤回的消息ID，
         note 为附加说明（为空表示文件和语音都发送成功）。
@@ -2083,7 +2157,11 @@ class Main(star.Star):
                 )
                 stdout, stderr = await process.communicate()
                 if process.returncode != 0:
-                    logger.error("Netease Music plugin: ffmpeg convert failed")
+                    err_text = stderr.decode("utf-8", errors="ignore").strip()[-500:]
+                    logger.error(
+                        "Netease Music plugin: ffmpeg convert failed: "
+                        f"{err_text}"
+                    )
                     temp_wav = None
                     voice_note = "（语音没磨好，只有文件喵）"
 
@@ -2103,30 +2181,35 @@ class Main(star.Star):
                 except Exception as e:
                     logger.warning(f"Netease Music plugin: send file failed (attempt {attempt}): {e!s}")
                     if attempt == 1:
-                        # 第一次失败：文件可能损坏，重新下载并重新内嵌标签后再试一次
-                        try:
-                            if temp_original and os.path.exists(temp_original):
-                                os.remove(temp_original)
-                        except Exception:
-                            pass
-                        temp_original = os.path.join(self.temp_dir, f"{song_id}_{int(time.time())}_retry{ext}")
-                        redownload_ok = await self.api.download_audio(audio_url, temp_original)
+                        # 第一次失败：文件可能损坏，重新下载并重新内嵌标签后再试一次。
+                        # 先下载到新路径，成功后再替换，避免重下失败时丢掉可用的原文件。
+                        retry_path = os.path.join(
+                            self.temp_dir, f"{song_id}_{int(time.time())}_retry{ext}"
+                        )
+                        redownload_ok = await self.api.download_audio(audio_url, retry_path)
                         if redownload_ok:
+                            try:
+                                if temp_original and os.path.exists(temp_original):
+                                    os.remove(temp_original)
+                            except Exception:
+                                pass
+                            temp_original = retry_path
                             await self._embed_tags(temp_original, title, artists, album, None, ext)
                         else:
-                            logger.warning("Netease Music plugin: re-download failed, give up retry")
+                            try:
+                                if os.path.exists(retry_path):
+                                    os.remove(retry_path)
+                            except Exception:
+                                pass
+                            logger.warning(
+                                "Netease Music plugin: re-download failed, "
+                                "keep original for voice fallback"
+                            )
                             break
 
             voice_sent = False
             if temp_wav and os.path.exists(temp_wav) and os.path.getsize(temp_wav) > 0:
-                for attempt in (1, 2):
-                    try:
-                        record_comp = Record.fromFileSystem(temp_wav)
-                        await event.send(MessageChain([record_comp]))
-                        voice_sent = True
-                        break
-                    except Exception as e:
-                        logger.error(f"Failed to send Record (attempt {attempt}): {e!s}")
+                voice_sent = await self._send_voice_record(event, temp_wav)
             elif not file_sent and self._ffmpeg_path and temp_original and os.path.exists(temp_original):
                 # 文件发不出去、语音又没转出来：补转一次语音，保证主人至少能听到
                 try:
@@ -2144,43 +2227,46 @@ class Main(star.Star):
                     process = await asyncio.create_subprocess_exec(
                         *fallback_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
                     )
-                    await process.communicate()
+                    _, stderr = await process.communicate()
+                    if process.returncode != 0:
+                        err_text = stderr.decode("utf-8", errors="ignore").strip()[-500:]
+                        logger.error(
+                            "Netease Music plugin: fallback ffmpeg convert failed: "
+                            f"{err_text}"
+                        )
                     if process.returncode == 0 and os.path.exists(temp_wav) and os.path.getsize(temp_wav) > 0:
-                        try:
-                            record_comp = Record.fromFileSystem(temp_wav)
-                            await event.send(MessageChain([record_comp]))
-                            voice_sent = True
-                        except Exception as e:
-                            logger.error(f"Failed to send fallback Record: {e!s}")
+                        voice_sent = await self._send_voice_record(event, temp_wav)
                 except Exception as e:
-                    logger.error(f"Failed to convert fallback voice: {e!s}")
+                    logger.error(
+                        "Netease Music plugin: Failed to convert fallback voice: "
+                        f"{type(e).__name__}: {e!r}"
+                    )
 
-            link_sent = False
             if not file_sent:
-                voice_status = "语音已经发出" if voice_sent else "语音也没能发出"
-                try:
-                    await event.send(MessageChain([Plain(
+                if voice_sent:
+                    prompt = (
                         f"「{display}」的文件没能递出去喵…\n"
-                        f"{voice_status}，主人可以先点播放链接听：\n"
-                        f"https://music.163.com/song?id={song_id}"
-                    )]))
-                    link_sent = True
+                        "本喵已经改用语音发给主人啦，先听听看喵~"
+                    )
+                else:
+                    prompt = (
+                        f"「{display}」的文件没能递出去喵…\n"
+                        "本喵的语音也没能递出去，稍后再叫本喵试试吧 T_T"
+                    )
+                try:
+                    await event.send(MessageChain([Plain(prompt)]))
                 except Exception as e:
-                    logger.warning(f"Netease Music plugin: send fallback link failed: {e!s}")
+                    logger.warning(f"Netease Music plugin: send fallback prompt failed: {e!s}")
 
             if file_sent and voice_sent:
                 note = ""
             elif file_sent:
                 note = voice_note or "（语音没递出去，只有文件喵）"
-            elif voice_sent and link_sent:
-                note = "（文件没发出去，已发语音和播放链接喵）"
-            elif link_sent:
-                note = "（文件/语音没发出去，已发播放链接喵）"
             elif voice_sent:
-                note = "（文件没发出去，只发了语音喵）"
+                note = "（文件没发出去，已改发语音喵）"
             else:
-                note = "（文件、语音和链接都没递出去喵 T_T）"
-            return _result(display, note, file_sent or voice_sent or link_sent)
+                note = "（文件、语音都没递出去喵 T_T）"
+            return _result(display, note, file_sent or voice_sent)
 
         except Exception as e:
             logger.error(f"Netease Music plugin: play failed: {e!s}", exc_info=True)
