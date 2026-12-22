@@ -7,7 +7,6 @@ import asyncio
 import shutil
 import subprocess
 import urllib.parse
-import tempfile
 import json
 from typing import Dict, Any, Optional, List, Tuple
 
@@ -51,6 +50,26 @@ QUALITY_NAMES = {
     "higher": "较高",
     "standard": "标准",
 }
+
+# fee：0 免费 / 1 VIP / 4 购买专辑 / 8 低音质免费
+_FEE_HINTS = {
+    1: "VIP 专属",
+    4: "需要购买专辑",
+    8: "仅低音质可听",
+}
+
+
+def _audio_unavailable_hint(info: Dict[str, Any]) -> str:
+    """把网易云 /song/url 的空链接翻译成能看懂的失败原因。"""
+    code = (info or {}).get("code")
+    fee = (info or {}).get("fee")
+    if code in (301, 401, -462):
+        return "接口要求登录，先 /login 扫码登录"
+    if fee in _FEE_HINTS:
+        return f"{_FEE_HINTS[fee]}，当前账号拿不到播放链接"
+    if code and code != 200:
+        return f"接口返回 code={code}"
+    return "接口没有返回播放链接（可能是版权/地区限制）"
 
 # LRC 时间标签：[mm:ss]、[mm:ss.xx]、[mm:ss.xxx]、[mm:ss:xx]
 _LRC_TIMESTAMP_RE = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
@@ -309,6 +328,13 @@ def _find_ffmpeg() -> Optional[str]:
     return None
 
 
+def _clean_cookie(cookie: str) -> str:
+    """整理 Cookie：去掉空段和多余空格，避免拼进 URL 后签名失效。"""
+    if not cookie:
+        return ""
+    return "; ".join(part.strip() for part in cookie.split(";") if part.strip())
+
+
 class NeteaseMusicAPI:
     def __init__(self, api_url: str, session: aiohttp.ClientSession):
         self.base_url = api_url.rstrip("/")
@@ -335,15 +361,32 @@ class NeteaseMusicAPI:
             data = await r.json()
             return (data.get("songs") or [])[:limit]
 
-    async def get_song_details(self, song_id: int) -> Optional[Dict[str, Any]]:
-        url = f"{self.base_url}/song/detail?ids={str(song_id)}"
-        async with self.session.get(url) as r:
+    async def get_song_details(
+        self, song_id: int, cookie: str = ""
+    ) -> Optional[Dict[str, Any]]:
+        """获取歌曲详情；部分 API 部署要求带 Cookie 才返回数据。"""
+        params: Dict[str, Any] = {"ids": str(song_id)}
+        clean_cookie = _clean_cookie(cookie)
+        if clean_cookie:
+            params["cookie"] = clean_cookie
+        async with self.session.get(f"{self.base_url}/song/detail", params=params) as r:
             r.raise_for_status()
             data = await r.json()
-            return data["songs"][0] if data.get("songs") else None
+        if not isinstance(data, dict):
+            logger.warning(f"Netease Music plugin: song detail not a dict: {data!r:.200}")
+            return None
+        songs = data.get("songs") or []
+        if not songs:
+            # 常见原因：接口要求登录、歌曲已下架 / 地区受限、API 版本过旧
+            logger.warning(
+                "Netease Music plugin: song detail empty "
+                f"(id={song_id}, code={data.get('code')}, msg={data.get('msg', '')})"
+            )
+            return None
+        return songs[0]
 
     async def get_lyrics(self, song_id: int, cookie: str = "") -> Dict[str, Any]:
-        clean_cookie = "; ".join(part.strip() for part in cookie.split(";")) if cookie else ""
+        clean_cookie = _clean_cookie(cookie)
         url = f"{self.base_url}/lyric"
         params = {"id": str(song_id)}
         if clean_cookie:
@@ -354,13 +397,18 @@ class NeteaseMusicAPI:
             return data if isinstance(data, dict) else {}
 
     async def get_audio_url(self, song_id: int, quality: str, cookie: str = "") -> Optional[Dict[str, Any]]:
-        clean_cookie = "; ".join(part.strip() for part in cookie.split(";")) if cookie else ""
-        url = f"{self.base_url}/song/url/v1?id={str(song_id)}&level={quality}&cookie={clean_cookie}"
-        async with self.session.get(url) as r:
+        clean_cookie = _clean_cookie(cookie)
+        params: Dict[str, Any] = {"id": str(song_id), "level": quality}
+        if clean_cookie:
+            params["cookie"] = clean_cookie
+        # 用 params 让 aiohttp 负责 URL 编码，避免 Cookie 里的空格 / 分号把请求弄坏
+        async with self.session.get(f"{self.base_url}/song/url/v1", params=params) as r:
             r.raise_for_status()
             data = await r.json()
-            audio_list = data.get("data") or [{}]
-            return audio_list[0] if audio_list else {}
+        if not isinstance(data, dict):
+            return {}
+        audio_list = data.get("data") or []
+        return audio_list[0] if audio_list else {}
 
     async def qr_key(self) -> Optional[str]:
         url = f"{self.base_url}/login/qr/key?timestamp={int(time.time() * 1000)}"
@@ -389,7 +437,7 @@ class NeteaseMusicAPI:
             return await r.json()
 
     async def get_user_playlists(self, uid: int, cookie: str = "", limit: int = 50) -> List[Dict[str, Any]]:
-        clean_cookie = "; ".join(part.strip() for part in cookie.split(";")) if cookie else ""
+        clean_cookie = _clean_cookie(cookie)
         url = (
             f"{self.base_url}/user/playlist?uid={uid}&limit={limit}"
             f"&cookie={clean_cookie}&timestamp={int(time.time() * 1000)}"
@@ -400,7 +448,7 @@ class NeteaseMusicAPI:
             return data.get("playlist") or []
 
     async def get_playlist_detail(self, playlist_id: int, cookie: str = "") -> Optional[Dict[str, Any]]:
-        clean_cookie = "; ".join(part.strip() for part in cookie.split(";")) if cookie else ""
+        clean_cookie = _clean_cookie(cookie)
         url = f"{self.base_url}/playlist/detail?id={playlist_id}&cookie={clean_cookie}&timestamp={int(time.time() * 1000)}"
         async with self.session.get(url) as r:
             r.raise_for_status()
@@ -408,7 +456,7 @@ class NeteaseMusicAPI:
             return data.get("playlist")
 
     async def get_playlist_tracks(self, playlist_id: int, limit: int, cookie: str = "") -> List[Dict[str, Any]]:
-        clean_cookie = "; ".join(part.strip() for part in cookie.split(";")) if cookie else ""
+        clean_cookie = _clean_cookie(cookie)
         url = f"{self.base_url}/playlist/track/all?id={playlist_id}&limit={limit}&cookie={clean_cookie}"
         async with self.session.get(url) as r:
             r.raise_for_status()
@@ -504,6 +552,9 @@ class Main(star.Star):
         self.config.setdefault("page_size", 10)
         self.config.setdefault("max_fetch_songs", 1000)
         self.config.setdefault("cookie", "")
+        # AstrBot 会把配置项的 schema 默认值写进配置，空字符串时回退到默认地址
+        api_url = str(self.config.get("api_url") or "").strip()
+        self.config["api_url"] = api_url or "http://127.0.0.1:3000"
 
         self.waiting_users: Dict[str, Dict[str, Any]] = {}
         self.download_pending_recall: Dict[str, List[int]] = {}
@@ -525,14 +576,15 @@ class Main(star.Star):
             logger.warning("Netease Music plugin: ffmpeg not found.")
 
         self.cleanup_task: Optional[asyncio.Task] = None
-        self.temp_dir = os.path.join(tempfile.gettempdir(), "netease_music_plugin")
-        os.makedirs(self.temp_dir, exist_ok=True)
+        # 按 AstrBot 规范统一使用插件数据目录，避免系统临时目录被系统清理后
+        # 路径失效（Windows 下会抛 WinError 3），也方便随插件一起备份/删除
+        self.data_dir = star.StarTools.get_data_dir("astrbot_plugin_163music")
+        self.temp_dir = os.path.join(str(self.data_dir), "temp")
+        self._ensure_temp_dir()
 
         self._qr_task: Optional[asyncio.Task] = None
         self._qr_phase: str = "idle"
-        self._cookie_path = str(
-            star.StarTools.get_data_dir("astrbot_plugin_163music") / "netease_login.json"
-        )
+        self._cookie_path = os.path.join(str(self.data_dir), "netease_login.json")
         self._load_saved_cookie()
 
     # ---------- 配置读取（统一来自 _conf_schema.json 对应的配置项） ----------
@@ -560,6 +612,18 @@ class Main(star.Star):
     def _max_fetch(self) -> int:
         """下载歌单时最大抓取的歌曲数量（上限 1000）。"""
         return self._cfg_int("max_fetch_songs", 1000, upper=1000)
+
+    def _ensure_temp_dir(self) -> str:
+        """确保临时目录存在后再使用（目录可能被系统或用户清理）。"""
+        try:
+            os.makedirs(self.temp_dir, exist_ok=True)
+        except OSError as e:
+            logger.warning(f"Netease Music plugin: create temp dir failed: {e!s}")
+        return self.temp_dir
+
+    def _temp_path(self, filename: str) -> str:
+        """生成临时文件路径，并保证父目录存在。"""
+        return os.path.join(self._ensure_temp_dir(), filename)
 
     async def _get_vip_type(self) -> int:
         """读取当前登录账号的 VIP 等级（缓存 10 分钟，避免频繁请求）。"""
@@ -822,6 +886,16 @@ class Main(star.Star):
     async def initialize(self):
         self.cleanup_task = asyncio.create_task(self._periodic_cleanup())
         logger.info("Netease Music plugin: cleanup task started.")
+        try:
+            timeout = aiohttp.ClientTimeout(total=10)
+            async with self.http_session.get(self.api.base_url, timeout=timeout) as r:
+                await r.read()
+            logger.info(f"Netease Music plugin: API reachable at {self.api.base_url}")
+        except Exception as e:
+            logger.error(
+                "Netease Music plugin: API not reachable at "
+                f"{self.api.base_url}: {type(e).__name__}: {e!s}"
+            )
 
     async def terminate(self):
         if self.cleanup_task and not self.cleanup_task.done():
@@ -838,32 +912,76 @@ class Main(star.Star):
         self.download_timers.clear()
         if self.http_session and not self.http_session.closed:
             await self.http_session.close()
+        # 插件卸载时尽量清掉本次运行留下的临时文件
+        try:
+            self._cleanup_temp_files(max_age=0)
+        except Exception as e:
+            logger.debug(f"Netease Music plugin: temp cleanup on terminate failed: {e!s}")
 
     async def _periodic_cleanup(self):
         while True:
-            await asyncio.sleep(60)
-            now = time.time()
-            # 点歌 / 下载会话由各自的看门狗负责超时提示与收尾，这里跳过
-            expired = [
-                sid for sid, us in self.waiting_users.items()
-                if us.get("expire", 0) < now
-                and not us.get("busy")
-                and sid not in self._session_timers
-                and sid not in self.download_timers
-            ]
-            for sid in expired:
-                self._stop_song_timer(sid)
-                self._stop_download_timer(sid)
-                self.waiting_users.pop(sid, None)
-                self.download_pending_recall.pop(sid, None)
             try:
-                for filename in os.listdir(self.temp_dir):
-                    filepath = os.path.join(self.temp_dir, filename)
-                    if os.path.isfile(filepath):
-                        if now - os.path.getmtime(filepath) > 3600:
-                            os.remove(filepath)
+                await asyncio.sleep(60)
+                self._cleanup_expired_sessions()
+                self._cleanup_temp_files()
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
+                # 清理任务本身不能挂掉，否则后续临时文件会一直堆积
                 logger.warning(f"Netease Music plugin: cleanup error: {e!s}")
+
+    def _cleanup_expired_sessions(self) -> None:
+        """回收已超时的点歌 / 下载会话。
+
+        这两类会话有自己的看门狗负责超时提示与收尾，这里只做兜底，
+        避免插件重启后残留的会话一直占用内存。
+        """
+        now = time.time()
+        expired = [
+            sid for sid, us in self.waiting_users.items()
+            if us.get("expire", 0) < now
+            and not us.get("busy")
+            and sid not in self._session_timers
+            and sid not in self.download_timers
+        ]
+        for sid in expired:
+            self._stop_song_timer(sid)
+            self._stop_download_timer(sid)
+            self.waiting_users.pop(sid, None)
+            self.download_pending_recall.pop(sid, None)
+
+    def _cleanup_temp_files(self, max_age: int = 3600) -> int:
+        """删除临时目录中超过 ``max_age`` 秒的残留文件。
+
+        目录被系统清理掉时会自动重建，不作为错误抛出。
+        """
+        if not os.path.isdir(self.temp_dir):
+            self._ensure_temp_dir()
+            return 0
+        now = time.time()
+        removed = 0
+        try:
+            filenames = os.listdir(self.temp_dir)
+        except OSError as e:
+            logger.warning(f"Netease Music plugin: list temp dir failed: {e!s}")
+            return 0
+        for filename in filenames:
+            filepath = os.path.join(self.temp_dir, filename)
+            try:
+                if not os.path.isfile(filepath):
+                    continue
+                if now - os.path.getmtime(filepath) <= max_age:
+                    continue
+                os.remove(filepath)
+                removed += 1
+            except FileNotFoundError:
+                # 并发发送/清理时文件可能已被删除，直接跳过
+                continue
+            except OSError as e:
+                logger.debug(
+                    f"Netease Music plugin: skip temp file {filename}: {e!s}"
+                )
+        return removed
 
     def _start_song_timer(self, session_id: str):
         old = self._session_timers.get(session_id)
@@ -1921,96 +2039,125 @@ class Main(star.Star):
         return False
 
     async def download_selected_track(self, event: AstrMessageEvent, tracks: List[Dict[str, Any]], num: int):
-        if not (1 <= num <= len(tracks)):
-            await self._send_download_msg(event, MessageChain([Plain(f"喵？列表里没有第 {num} 首喵…主人再对对编号嘛？ (｀ω´)")]))
-            return
+        notice_ids: List[Optional[int]] = []
 
-        selected = tracks[num - 1]
-        song_id = selected.get("id")
-        if not song_id:
-            await self._send_download_msg(event, MessageChain([Plain("呜喵…这首歌没有ID，本喵叼不动它喵… (=;ω;=)")]))
-            return
+        async def notice(text: str) -> None:
+            """发送下载提示并记录消息 ID，稍后统一撤回。"""
+            notice_ids.append(
+                await self._send_download_msg(event, MessageChain([Plain(text)]))
+            )
 
-        temp_original: Optional[str] = None
-        temp_cover: Optional[str] = None
         try:
-            song_details = await self.api.get_song_details(song_id)
-            if not song_details:
-                raise ValueError("无法获取歌曲详细信息。")
+            if not (1 <= num <= len(tracks)):
+                await notice(f"喵？列表里没有第 {num} 首喵…主人再对对编号嘛？ (｀ω´)")
+                return
 
+            selected = tracks[num - 1]
+            song_id = selected.get("id")
+            if not song_id:
+                await notice("呜喵…这首歌没有ID，本喵叼不动它喵… (=;ω;=)")
+                return
+
+            temp_original: Optional[str] = None
+            temp_cover: Optional[str] = None
             try:
-                audio_info = await self.api.get_audio_url(song_id, "standard", self.config.get("cookie", ""))
-            except Exception as e:
-                logger.warning(f"Netease Music plugin: get_audio_url error: {e!s}")
-                audio_info = None
-            if not audio_info or not audio_info.get("url"):
-                await self._send_download_msg(event, MessageChain([Plain(
-                    f"喵~ 第 {num} 首暂时叼不到链接…本喵先跳过它啦~"
-                )]))
-                return
+                song_details = await self.api.get_song_details(
+                    song_id, self.config.get("cookie", "")
+                )
+                if not song_details:
+                    # 部分 API 部署在未登录时 song/detail 会返回空列表，
+                    # 这里退回列表项自带的元数据，保证还能继续取播放链接
+                    logger.warning(
+                        "Netease Music plugin: song detail empty, fallback to list item "
+                        f"(id={song_id})"
+                    )
+                    song_details = selected if isinstance(selected, dict) else {}
 
-            audio_url = audio_info["url"]
-            title = song_details.get("name", "")
-            artists = " / ".join(a["name"] for a in song_details.get("ar", []))
-            album = song_details.get("al", {}).get("name", "未知专辑")
-            cover_url = song_details.get("al", {}).get("picUrl", "")
-            ext = os.path.splitext(urllib.parse.urlparse(audio_url).path)[1] or ".mp3"
-            temp_original = os.path.join(self.temp_dir, f"{song_id}_{int(time.time())}{ext}")
-
-            await self._send_download_msg(event, MessageChain([Plain(
-                f"正在下载第 {num} 首：{title}\n请稍等一下喵~"
-            )]))
-
-            download_ok = await self.api.download_audio(audio_url, temp_original)
-            if not download_ok:
-                await self._send_download_msg(event, MessageChain([Plain(
-                    f"呜喵…第 {num} 首搬运失败了…是不是网线被别的猫咬了呀？ (=;ω;=)"
-                )]))
-                return
-
-            if cover_url and self._ffmpeg_path:
                 try:
-                    cover_bytes = await self.api.download_image(cover_url)
-                    if cover_bytes:
-                        temp_cover = os.path.join(self.temp_dir, f"{song_id}_{int(time.time())}_cover.jpg")
-                        with open(temp_cover, "wb") as f:
-                            f.write(cover_bytes)
+                    audio_info = await self.api.get_audio_url(
+                        song_id, "standard", self.config.get("cookie", "")
+                    )
                 except Exception as e:
-                    logger.warning(f"Netease Music plugin: cover download failed: {e!s}")
-                    temp_cover = None
+                    logger.warning(f"Netease Music plugin: get_audio_url error: {e!s}")
+                    audio_info = None
+                if not audio_info or not audio_info.get("url"):
+                    hint = _audio_unavailable_hint(audio_info or {})
+                    logger.warning(
+                        f"Netease Music plugin: no audio for song {song_id}: {hint} "
+                        f"(info={audio_info}, has_cookie={bool(self.config.get('cookie'))})"
+                    )
+                    await notice(
+                        f"喵~ 第 {num} 首暂时叼不到链接…\n（{hint}）\n本喵先跳过它啦~"
+                    )
+                    return
 
-            lyrics = await self._fetch_lyrics_for_embedding(song_id)
-            tagged = await self._embed_tags(temp_original, title, artists, album, temp_cover, ext, lyrics)
+                audio_url = audio_info["url"]
+                title = song_details.get("name") or f"第 {num} 首"
+                artists = self._song_artists(song_details) or "未知歌手"
+                album = self._song_album(song_details)
+                cover_url = (
+                    song_details.get("al") or song_details.get("album") or {}
+                ).get("picUrl", "")
+                ext = os.path.splitext(urllib.parse.urlparse(audio_url).path)[1] or ".mp3"
+                temp_original = self._temp_path(f"{song_id}_{int(time.time())}{ext}")
 
-            file_name = f"{title} - {artists}{ext}"
-            try:
-                await event.send(MessageChain([File(file=temp_original, name=file_name)]))
-                lyrics_note = "（歌词已内嵌）" if (lyrics and tagged) else ""
-                await self._send_download_msg(event, MessageChain([Plain(
-                    f"第 {num} 首完成：{title} - {artists}\n"
-                    f"文件已发送喵~{lyrics_note}"
-                )]))
-            except Exception as e:
-                logger.warning(f"Netease Music plugin: send file failed: {e!s}")
-                await self._send_download_msg(event, MessageChain([Plain(
-                    f"呜喵…第 {num} 首文件递不出去…\n"
-                    "可能被群门口的门卫拦住了喵… (=;ω;=)"
-                )]))
+                await notice(f"正在下载第 {num} 首：{title}\n请稍等一下喵~")
 
-        except Exception as e:
-            logger.error(f"Netease Music plugin: download failed: {e!s}", exc_info=True)
-            await self._send_download_msg(event, MessageChain([Plain(
-                f"呜…搬运第 {num} 首的时候，\n"
-                f"本喵摔了个猫跟头喵…\n"
-                f"({type(e).__name__}: {e!s})"
-            )]))
-        finally:
-            for fpath in (temp_original, temp_cover):
-                if fpath and os.path.exists(fpath):
+                download_ok = await self.api.download_audio(audio_url, temp_original)
+                if not download_ok:
+                    await notice(
+                        f"呜喵…第 {num} 首搬运失败了…是不是网线被别的猫咬了呀？ (=;ω;=)"
+                    )
+                    return
+
+                if cover_url and self._ffmpeg_path:
                     try:
-                        os.remove(fpath)
+                        cover_bytes = await self.api.download_image(cover_url)
+                        if cover_bytes:
+                            temp_cover = self._temp_path(
+                                f"{song_id}_{int(time.time())}_cover.jpg"
+                            )
+                            with open(temp_cover, "wb") as f:
+                                f.write(cover_bytes)
                     except Exception as e:
-                        logger.warning(f"Netease Music plugin: remove failed: {e!s}")
+                        logger.warning(f"Netease Music plugin: cover download failed: {e!s}")
+                        temp_cover = None
+
+                lyrics = await self._fetch_lyrics_for_embedding(song_id)
+                tagged = await self._embed_tags(
+                    temp_original, title, artists, album, temp_cover, ext, lyrics
+                )
+
+                file_name = f"{title} - {artists}{ext}"
+                try:
+                    await event.send(MessageChain([File(file=temp_original, name=file_name)]))
+                    lyrics_note = "（歌词已内嵌）" if (lyrics and tagged) else ""
+                    await notice(
+                        f"第 {num} 首完成：{title} - {artists}\n文件已发送喵~{lyrics_note}"
+                    )
+                except Exception as e:
+                    logger.warning(f"Netease Music plugin: send file failed: {e!s}")
+                    await notice(
+                        f"呜喵…第 {num} 首文件递不出去…\n可能被群门口的门卫拦住了喵… (=;ω;=)"
+                    )
+
+            except Exception as e:
+                logger.error(f"Netease Music plugin: download failed: {e!s}", exc_info=True)
+                await notice(
+                    f"呜…搬运第 {num} 首的时候，\n本喵摔了个猫跟头喵…\n"
+                    f"({type(e).__name__}: {e!s})"
+                )
+            finally:
+                for fpath in (temp_original, temp_cover):
+                    if fpath and os.path.exists(fpath):
+                        try:
+                            os.remove(fpath)
+                        except Exception as e:
+                            logger.warning(f"Netease Music plugin: remove failed: {e!s}")
+        finally:
+            # 每首歌处理完就收回本次的下载提示，群里只保留歌曲文件；
+            # 这些消息仍留在待撤回列表里，* 结束时会再尝试一次
+            await self._recall_ids(event, notice_ids)
 
     async def _play_selected_songs(self, event: AstrMessageEvent, songs: List[Dict[str, Any]],
                                    nums: List[int], us: Dict[str, Any]):
@@ -2045,18 +2192,28 @@ class Main(star.Star):
         await self._recall_ids(event, recall_ids)
 
         sent = [r for r in results if r["ok"]]
+        failed = [r for r in results if not r["ok"]]
         if sent:
             lines = ["全部叼完啦！这次的战利品喵："]
             for idx, r in enumerate(results, 1):
                 note = f" {r['note']}" if r["note"] else ""
                 lines.append(f"  {idx}. {r['title']}{note}")
+            if failed:
+                lines.append("没叼到的几首：")
+                for r in failed:
+                    lines.append(f"  · {r['title']} {r['note'] or '（未知原因）'}")
             lines.append("本喵开心得原地咕噜咕噜~ (=^･ω･^=)")
             await event.send(MessageChain([Plain("\n".join(lines))]))
         else:
-            await event.send(MessageChain([Plain(
-                "呜喵…这次一件战利品都没叼回来…\n"
-                "可能被群限制了，稍后再放本喵出门一趟好不好？ (=;ω;=)"
-            )]))
+            lines = ["呜喵…这次一件战利品都没叼回来…"]
+            for idx, r in enumerate(results, 1):
+                lines.append(f"  {idx}. {r['title']} {r['note'] or '（未知原因）'}")
+            lines.append("")
+            lines.append(
+                "如果是登录或版权问题，可以先 /login 给本喵系上项圈，\n"
+                "再让本喵跑一趟喵~ (=;ω;=)"
+            )
+            await event.send(MessageChain([Plain("\n".join(lines))]))
 
     async def _send_voice_record(self, event: AstrMessageEvent, wav_path: str) -> bool:
         """发送语音；兼容 file:// URI 与本地路径两种组件写法。"""
@@ -2097,36 +2254,56 @@ class Main(star.Star):
         temp_original: Optional[str] = None
         temp_wav: Optional[str] = None
         try:
-            song_details = await self.api.get_song_details(song_id)
+            song_details = await self.api.get_song_details(
+                song_id, self.config.get("cookie", "")
+            )
             if not song_details:
-                raise ValueError("无法获取歌曲详细信息。")
+                # 部分 API 部署在未登录时 song/detail 会返回空列表，
+                # 这里退回列表项自带的元数据，保证还能继续取播放链接
+                logger.warning(
+                    "Netease Music plugin: song detail empty, fallback to list item "
+                    f"(id={song_id})"
+                )
+                song_details = selected if isinstance(selected, dict) else {}
 
             quality_chain = await self._quality_chain()
 
             audio_info = None
+            last_info: Dict[str, Any] = {}
             for q in quality_chain:
                 try:
                     info = await self.api.get_audio_url(song_id, q, self.config.get("cookie", ""))
                 except Exception as e:
                     logger.warning(f"Netease Music plugin: get_audio_url({q}) error: {e!s}")
                     continue
+                last_info = info or {}
                 if info and info.get("url"):
                     audio_info = info
                     break
+                if info:
+                    logger.warning(
+                        f"Netease Music plugin: no playable url at {q} "
+                        f"(code={info.get('code')}, fee={info.get('fee')})"
+                    )
             if not audio_info:
-                return _result(title_guess, "（拿不到链接，空手而归喵）", False)
+                hint = _audio_unavailable_hint(last_info)
+                logger.warning(
+                    f"Netease Music plugin: no audio for song {song_id}: {hint} "
+                    f"(last={last_info}, has_cookie={bool(self.config.get('cookie'))})"
+                )
+                return _result(title_guess, f"（{hint}喵）", False)
             audio_url = audio_info["url"]
 
-            title = song_details.get("name", "")
-            artists = " / ".join(a["name"] for a in song_details.get("ar", []))
-            album = song_details.get("al", {}).get("name", "未知专辑")
-            cover_url = song_details.get("al", {}).get("picUrl", "")
-            duration_ms = song_details.get("dt", 0)
+            title = song_details.get("name") or title_guess
+            artists = self._song_artists(song_details) or "未知歌手"
+            album = self._song_album(song_details)
+            cover_url = (song_details.get("al") or song_details.get("album") or {}).get("picUrl", "")
+            duration_ms = self._song_duration(song_details)
             dur_str = f"{duration_ms // 60000}:{(duration_ms % 60000) // 1000:02d}"
             display = f"{title} - {artists}".rstrip(" -")
 
             ext = os.path.splitext(urllib.parse.urlparse(audio_url).path)[1] or ".mp3"
-            temp_original = os.path.join(self.temp_dir, f"{song_id}_{int(time.time())}{ext}")
+            temp_original = self._temp_path(f"{song_id}_{int(time.time())}{ext}")
             dl_msg_id = await self._send_track(event, MessageChain([Plain(
                 f"喵~ 本喵去叼第 {num} 首「{title}」了，\n尾巴摇啊摇，稍等一下下喵~"
             )]))
@@ -2140,7 +2317,7 @@ class Main(star.Star):
             if not self._ffmpeg_path:
                 voice_note = "（没找到 ffmpeg，只叼得动文件喵）"
             else:
-                temp_wav = os.path.join(self.temp_dir, f"{song_id}_{int(time.time())}.wav")
+                temp_wav = self._temp_path(f"{song_id}_{int(time.time())}.wav")
                 convert_cmd = [
                     self._ffmpeg_path,
                     "-i", temp_original,
@@ -2183,8 +2360,8 @@ class Main(star.Star):
                     if attempt == 1:
                         # 第一次失败：文件可能损坏，重新下载并重新内嵌标签后再试一次。
                         # 先下载到新路径，成功后再替换，避免重下失败时丢掉可用的原文件。
-                        retry_path = os.path.join(
-                            self.temp_dir, f"{song_id}_{int(time.time())}_retry{ext}"
+                        retry_path = self._temp_path(
+                            f"{song_id}_{int(time.time())}_retry{ext}"
                         )
                         redownload_ok = await self.api.download_audio(audio_url, retry_path)
                         if redownload_ok:
@@ -2213,7 +2390,7 @@ class Main(star.Star):
             elif not file_sent and self._ffmpeg_path and temp_original and os.path.exists(temp_original):
                 # 文件发不出去、语音又没转出来：补转一次语音，保证主人至少能听到
                 try:
-                    temp_wav = os.path.join(self.temp_dir, f"{song_id}_{int(time.time())}_voice.wav")
+                    temp_wav = self._temp_path(f"{song_id}_{int(time.time())}_voice.wav")
                     fallback_cmd = [
                         self._ffmpeg_path,
                         "-i", temp_original,
