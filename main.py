@@ -1,19 +1,56 @@
 import os
 import re
 import time
+import random
+import sys
+import gzip
+import platform
+import hashlib
+import zipfile
+import lzma
 import base64
+import xml.etree.ElementTree as ET
 import aiohttp
 import asyncio
 import shutil
 import subprocess
 import urllib.parse
 import json
+import struct
+import zlib
 from typing import Dict, Any, Optional, List, Tuple
 
 try:
     import imageio_ffmpeg
 except ImportError:
     imageio_ffmpeg = None
+
+try:
+    import qrcode
+except ImportError:
+    qrcode = None
+
+try:
+    from .netease_crypto import (
+        decrypt_ncm_file,
+        eapi_decrypt_response,
+        eapi_encrypt_request,
+        is_ncm_file,
+        weapi_encrypt,
+    )
+except ImportError:
+    from netease_crypto import (
+        decrypt_ncm_file,
+        eapi_decrypt_response,
+        eapi_encrypt_request,
+        is_ncm_file,
+        weapi_encrypt,
+    )
+
+try:
+    from .qqmusic_lyrics import QQMusicLyricsClient
+except ImportError:
+    from qqmusic_lyrics import QQMusicLyricsClient
 
 from astrbot.api import star, logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -29,6 +66,13 @@ QUALITY_LADDER = [
 ]
 # 无 VIP 时可回退的音质
 FREE_QUALITIES = ("lossless", "exhigh", "higher", "standard")
+# 无 YRC 逐字歌词时，从 AMLL TTML 数据库补逐字歌词（与 b-music 相同来源）
+AMLL_TTML_MIRRORS = (
+    "https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/ncm-lyrics/",
+    "https://fastly.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/ncm-lyrics/",
+    "https://cdn.jsdmirror.com/gh/amll-dev/amll-ttml-db@main/ncm-lyrics/",
+    "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/ncm-lyrics/",
+)
 # 点歌会话 1 分 50 秒无新操作时收尾，赶在 QQ 2 分钟撤回窗口内
 POINT_SONG_IDLE_SECONDS = 110
 POINT_SONG_STAGES = ("type", "artist", "song")
@@ -88,10 +132,31 @@ def _lrc_timestamp_ms(match) -> int:
     return (minutes * 60 + seconds) * 1000 + int(fraction)
 
 
+def _is_lrc_credit_json_line(line: str) -> bool:
+    """新版歌词接口会在 lrc / yrc 顶部塞入角色信息 JSON 行，不能当歌词。"""
+    stripped = (line or "").strip()
+    if not stripped.startswith("{"):
+        return False
+    try:
+        obj = json.loads(stripped)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(obj, dict) and "t" in obj and "c" in obj
+
+
+def _clean_lrc_text(text: str) -> str:
+    lines = []
+    for line in (text or "").splitlines():
+        if _is_lrc_credit_json_line(line):
+            continue
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
 def _merge_lrc_lyrics(original: str, translation: str = "") -> str:
     """把翻译按时间轴并进原文，得到播放器可直接显示的双语 LRC。"""
-    original = (original or "").strip()
-    translation = (translation or "").strip()
+    original = _clean_lrc_text(original)
+    translation = _clean_lrc_text(translation)
     if not original:
         return translation
     if not translation:
@@ -136,6 +201,388 @@ def _merge_lrc_lyrics(original: str, translation: str = "") -> str:
     if not matched:
         return f"{original}\n\n{translation}"
     return "\n".join(merged).strip()
+
+
+_YRC_LINE_RE = re.compile(r"^\[(\d+),(\d+)\](.*)$")
+_YRC_WORD_META_RE = re.compile(r"\((\d+),(\d+),(-?\d+)\)")
+
+
+def _format_lrc_time(ms: int) -> str:
+    ms = max(0, int(ms))
+    minutes, rem = divmod(ms, 60000)
+    seconds, millis = divmod(rem, 1000)
+    return f"{minutes:02d}:{seconds:02d}.{millis // 10:02d}"
+
+
+def _lrc_timed_texts(text: str) -> List[Tuple[int, str]]:
+    """解析普通 LRC，返回按时间排序的 (毫秒, 文本)。"""
+    result: List[Tuple[int, str]] = []
+    for line in _clean_lrc_text(text).splitlines():
+        matches = list(_LRC_TIMESTAMP_RE.finditer(line))
+        if not matches:
+            continue
+        lyric = _LRC_TIMESTAMP_RE.sub("", line).strip()
+        if not lyric or set(lyric) <= {"/"}:
+            continue
+        for match in matches:
+            result.append((_lrc_timestamp_ms(match), lyric))
+    result.sort(key=lambda item: item[0])
+    return result
+
+
+_LRC_WORD_TAG_RE = re.compile(r"<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>")
+
+
+def _lyric_metrics(text: str) -> Tuple[int, int, int]:
+    """返回 (有内容的行数, 逐字标记数, 最后一个歌词时间/毫秒)。"""
+    line_count = 0
+    word_count = 0
+    last_ms = 0
+    for line in (text or "").splitlines():
+        matches = list(_LRC_TIMESTAMP_RE.finditer(line))
+        if not matches:
+            continue
+        plain = _LRC_TIMESTAMP_RE.sub("", line)
+        tags = _LRC_WORD_TAG_RE.findall(plain)
+        word_count += len(tags)
+        plain = _LRC_WORD_TAG_RE.sub("", plain).strip()
+        if not plain:
+            continue
+        line_count += 1
+        last_ms = max(last_ms, max(_lrc_timestamp_ms(m) for m in matches))
+    return line_count, word_count, last_ms
+
+
+def _lyric_is_complete(text: str, duration_ms: int = 0,
+                       require_words: bool = True) -> bool:
+    """判断歌词是否完整：至少几行、有逐字标记，且覆盖到歌曲后段。"""
+    line_count, word_count, last_ms = _lyric_metrics(text)
+    if line_count < 3:
+        return False
+    if require_words and word_count <= line_count:
+        return False
+    if duration_ms and duration_ms > 0:
+        if last_ms < int(duration_ms * 0.6):
+            return False
+    return True
+
+
+def _lyric_quality(text: str, duration_ms: int = 0) -> Tuple[int, float, int, int]:
+    """候选歌词排序依据：逐字 > 覆盖度 > 行数 > 逐字数量。"""
+    line_count, word_count, last_ms = _lyric_metrics(text)
+    coverage = 1.0
+    if duration_ms and duration_ms > 0:
+        coverage = min(1.0, last_ms / duration_ms)
+    return (
+        1 if line_count and word_count > line_count else 0,
+        coverage,
+        line_count,
+        word_count,
+    )
+
+
+def _parse_yrc_lines(text: str) -> List[Tuple[int, int, List[Tuple[int, int, str]]]]:
+    """解析网易云 YRC 逐字歌词：[行开始,行时长](字开始,字时长,标记)字。"""
+    result: List[Tuple[int, int, List[Tuple[int, int, str]]]] = []
+    for raw_line in (text or "").splitlines():
+        match = _YRC_LINE_RE.match(raw_line.strip())
+        if not match:
+            continue
+        line_start = int(match.group(1))
+        line_duration = int(match.group(2))
+        rest = match.group(3)
+        metas = list(_YRC_WORD_META_RE.finditer(rest))
+        words: List[Tuple[int, int, str]] = []
+        for index, meta in enumerate(metas):
+            word_end = metas[index + 1].start() if index + 1 < len(metas) else len(rest)
+            word = rest[meta.end():word_end]
+            if not word:
+                continue
+            words.append((int(meta.group(1)), int(meta.group(2)), word))
+        if not words:
+            plain = _YRC_WORD_META_RE.sub("", rest).strip()
+            if plain:
+                words.append((line_start, line_duration, plain))
+        result.append((line_start, line_duration, words))
+    result.sort(key=lambda item: item[0])
+    return result
+
+
+def _render_enhanced_lrc(
+    lines: List[Tuple[int, int, List[Tuple[int, int, str]]]],
+    translation: str = "",
+) -> str:
+    """把逐字行渲染成增强型 LRC（A2）：[行时间]<字时间>字...。"""
+    if not lines:
+        return ""
+
+    translations = _lrc_timed_texts(translation)
+    translation_buckets: Dict[int, List[str]] = {}
+    for time_ms, text in translations:
+        bucket = translation_buckets.setdefault(time_ms, [])
+        if text not in bucket:
+            bucket.append(text)
+    translation_times = sorted(translation_buckets)
+
+    def nearest_translation(time_ms: int) -> str:
+        if not translation_times:
+            return ""
+        # 二分查找最近时间点，容忍 YRC 与 LRC 之间 10ms 左右的取整差。
+        import bisect
+        pos = bisect.bisect_left(translation_times, time_ms)
+        candidates: List[int] = []
+        if pos < len(translation_times):
+            candidates.append(translation_times[pos])
+        if pos > 0:
+            candidates.append(translation_times[pos - 1])
+        best_time = min(candidates, key=lambda value: abs(value - time_ms))
+        if abs(best_time - time_ms) > 250:
+            return ""
+        return " / ".join(translation_buckets[best_time])
+
+    output: List[str] = []
+    for line_start, line_duration, words in lines:
+        if not words:
+            line_body = ""
+        else:
+            line_body = ""
+            for word_start, _word_duration, word in words:
+                line_body += f"<{_format_lrc_time(word_start)}>{word}"
+        translated = nearest_translation(line_start)
+        if translated and translated not in line_body:
+            line_body += f"  {translated}"
+        if line_body:
+            output.append(f"[{_format_lrc_time(line_start)}]{line_body}")
+        else:
+            output.append(f"[{_format_lrc_time(line_start)}]")
+    return "\n".join(output).strip()
+
+
+def _build_enhanced_lrc(yrc_text: str, translation: str = "") -> str:
+    """把网易云 YRC 转成增强型 LRC。"""
+    return _render_enhanced_lrc(_parse_yrc_lines(yrc_text), translation)
+
+
+_QRC_LINE_RE = re.compile(r"^\[(\d+),(\d+)\](.*)$")
+_QRC_WORD_META_RE = re.compile(r"\((\d+),(\d+)\)")
+
+
+def _parse_qrc_lines(text: str) -> List[Tuple[int, int, List[Tuple[int, int, str]]]]:
+    """解析 QQ 音乐 QRC 逐字歌词：字(开始,时长)字(开始,时长)...。"""
+    result: List[Tuple[int, int, List[Tuple[int, int, str]]]] = []
+    for raw_line in (text or "").splitlines():
+        match = _QRC_LINE_RE.match(raw_line.strip())
+        if not match:
+            continue
+        line_start = int(match.group(1))
+        line_duration = int(match.group(2))
+        rest = match.group(3)
+        words: List[Tuple[int, int, str]] = []
+        pos = 0
+        for meta in _QRC_WORD_META_RE.finditer(rest):
+            word = rest[pos:meta.start()]
+            if word:
+                words.append((int(meta.group(1)), int(meta.group(2)), word))
+            pos = meta.end()
+        if pos < len(rest):
+            tail = rest[pos:]
+            if tail:
+                if words:
+                    first, duration, last_word = words[-1]
+                    words[-1] = (first, duration, last_word + tail)
+                else:
+                    words.append((line_start, line_duration, tail))
+        result.append((line_start, line_duration, words))
+    result.sort(key=lambda item: item[0])
+    return result
+
+
+def _build_enhanced_lrc_from_qrc(qrc_text: str, translation: str = "") -> str:
+    """把 QQ 音乐 QRC 转成增强型 LRC。"""
+    return _render_enhanced_lrc(_parse_qrc_lines(qrc_text), translation)
+
+
+def _xml_local_name(name: str) -> str:
+    return name.rsplit("}", 1)[-1] if "}" in name else name
+
+
+def _xml_attr(element, local_name: str) -> str:
+    for key, value in element.attrib.items():
+        if _xml_local_name(key) == local_name:
+            return value
+    return ""
+
+
+def _ttml_time_ms(value: str) -> Optional[int]:
+    text = (value or "").strip()
+    if not text:
+        return None
+    multiplier = 1000.0
+    lowered = text.lower()
+    if lowered.endswith("ms"):
+        text = text[:-2]
+        multiplier = 1.0
+    elif lowered.endswith("s"):
+        text = text[:-1]
+    try:
+        if ":" in text:
+            seconds = 0.0
+            for part in text.split(":"):
+                seconds = seconds * 60 + float(part)
+            return int(round(seconds * 1000))
+        return int(round(float(text) * multiplier))
+    except ValueError:
+        return None
+
+
+def _ttml_pick_translation(spans: List[Tuple[str, str]]) -> str:
+    best_text = ""
+    best_rank = -1
+    for lang, text in spans:
+        if not text:
+            continue
+        code = (lang or "").lower().replace("_", "-")
+        if code in ("zh", "zh-cn", "zh-sg") or code.startswith("zh-hans"):
+            rank = 100
+        elif code.startswith("zh"):
+            rank = 80
+        elif not code:
+            rank = 10
+        else:
+            rank = 0
+        if rank > best_rank:
+            best_text = text
+            best_rank = rank
+    return best_text.strip()
+
+
+def _build_enhanced_lrc_from_ttml(ttml_text: str, fallback_translation: str = "") -> str:
+    """把 AMLL TTML（逐字 span）转成增强型 LRC，供 /163下载 内嵌。"""
+    try:
+        root = ET.fromstring(ttml_text)
+    except (ET.ParseError, TypeError, ValueError):
+        return ""
+
+    body = next(
+        (node for node in root.iter() if _xml_local_name(node.tag) == "body"),
+        None,
+    )
+    if body is None:
+        return ""
+    divs = [node for node in list(body) if _xml_local_name(node.tag) == "div"]
+
+    def has_word_spans(p_node) -> bool:
+        for child in list(p_node):
+            if _xml_local_name(child.tag) != "span":
+                continue
+            role = _xml_attr(child, "role").strip().lower()
+            if not role and _xml_attr(child, "begin"):
+                return True
+        return False
+
+    chosen = None
+    for div in divs:
+        paragraphs = [
+            node for node in div.iter()
+            if _xml_local_name(node.tag) == "p"
+        ]
+        if any(has_word_spans(node) for node in paragraphs):
+            chosen = div
+            break
+    if chosen is None:
+        chosen = divs[0] if divs else body
+
+    fallback_buckets: Dict[int, List[str]] = {}
+    for time_ms, text in _lrc_timed_texts(fallback_translation):
+        bucket = fallback_buckets.setdefault(time_ms, [])
+        if text not in bucket:
+            bucket.append(text)
+    fallback_times = sorted(fallback_buckets)
+
+    def nearest_fallback(time_ms: int) -> str:
+        if not fallback_times:
+            return ""
+        import bisect
+        pos = bisect.bisect_left(fallback_times, time_ms)
+        candidates = []
+        if pos < len(fallback_times):
+            candidates.append(fallback_times[pos])
+        if pos > 0:
+            candidates.append(fallback_times[pos - 1])
+        best_time = min(candidates, key=lambda value: abs(value - time_ms))
+        if abs(best_time - time_ms) > 250:
+            return ""
+        return " / ".join(fallback_buckets[best_time])
+
+    output: List[str] = []
+    for paragraph in chosen.iter():
+        if _xml_local_name(paragraph.tag) != "p":
+            continue
+        p_start = _ttml_time_ms(_xml_attr(paragraph, "begin")) or 0
+        p_end = _ttml_time_ms(_xml_attr(paragraph, "end"))
+        words: List[Tuple[int, int, str]] = []
+        translation_spans: List[Tuple[str, str]] = []
+        explicit_word_times = False
+        pending_text = paragraph.text or ""
+        for child in list(paragraph):
+            if _xml_local_name(child.tag) != "span":
+                pending_text += "".join(child.itertext()) + (child.tail or "")
+                continue
+            role = _xml_attr(child, "role").strip().lower()
+            span_text = "".join(child.itertext())
+            tail = child.tail or ""
+            if role in ("x-translation", "translation"):
+                if span_text.strip():
+                    translation_spans.append(
+                        ((_xml_attr(child, "lang") or ""), span_text.strip())
+                    )
+                pending_text += tail
+                continue
+            if role in ("x-roman", "roman", "x-bg", "bg"):
+                pending_text += tail
+                continue
+            if role:
+                pending_text += tail
+                continue
+            begin = _ttml_time_ms(_xml_attr(child, "begin"))
+            end = _ttml_time_ms(_xml_attr(child, "end"))
+            if begin is None:
+                begin = p_start
+            else:
+                explicit_word_times = True
+            if end is None:
+                end = p_end if p_end is not None else begin
+            text = (pending_text + span_text) if pending_text.strip() else span_text
+            pending_text = tail
+            if text:
+                words.append((begin, max(0, end - begin), text))
+
+        if pending_text.strip() and words:
+            last_start, last_duration, last_text = words[-1]
+            words[-1] = (last_start, last_duration, last_text + pending_text)
+        if words and not explicit_word_times:
+            combined = "".join(text for _begin, _duration, text in words)
+            words = [
+                (p_start, max(0, (p_end or p_start) - p_start), combined)
+            ]
+        if not words:
+            plain = pending_text.strip()
+            if plain:
+                words.append((p_start, max(0, (p_end or p_start) - p_start), plain))
+        if not words:
+            continue
+
+        line_body = "".join(
+            f"<{_format_lrc_time(begin)}>{text}"
+            for begin, _duration, text in words
+        )
+        translation = _ttml_pick_translation(translation_spans)
+        if not translation:
+            translation = nearest_fallback(p_start)
+        if translation and translation not in line_body:
+            line_body += f"  {translation}"
+        output.append(f"[{_format_lrc_time(p_start)}]{line_body}")
+    return "\n".join(output).strip()
 
 
 def _id3_synchsafe_decode(data: bytes) -> int:
@@ -294,10 +741,203 @@ def _write_mp3_uslt(audio_path: str, lyrics: str) -> bool:
                 os.remove(temp_path)
         except OSError:
             pass
+    return False
+
+
+def _embed_cover_with_mutagen(audio_path: str, cover_path: str, ext: str) -> bool:
+    """用纯 Python 的 mutagen 补封面，供没有 mjpeg 的精简 ffmpeg 使用。"""
+    try:
+        with open(cover_path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return False
+    if not data:
+        return False
+    ext = ext.lower()
+    is_png = data[:8] == b"\x89PNG\r\n\x1a\n"
+    is_jpeg = data[:2] == b"\xff\xd8"
+    mime = "image/png" if is_png else "image/jpeg"
+    try:
+        if ext == ".mp3":
+            from mutagen.id3 import APIC, ID3, ID3NoHeaderError
+            try:
+                tags = ID3(audio_path)
+            except ID3NoHeaderError:
+                tags = ID3()
+            tags.delall("APIC")
+            tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=data))
+            tags.save(audio_path, v2_version=3)
+            return True
+        if ext == ".flac":
+            from mutagen.flac import FLAC, Picture
+            audio = FLAC(audio_path)
+            audio.clear_pictures()
+            picture = Picture()
+            picture.type = 3
+            picture.mime = mime
+            picture.desc = "Cover"
+            picture.data = data
+            audio.add_picture(picture)
+            audio.save()
+            return True
+        if ext in (".m4a", ".mp4", ".m4b"):
+            from mutagen.mp4 import MP4, MP4Cover
+            if not (is_png or is_jpeg):
+                return False
+            audio = MP4(audio_path)
+            audio["covr"] = [
+                MP4Cover(
+                    data,
+                    imageformat=(
+                        MP4Cover.FORMAT_PNG if is_png else MP4Cover.FORMAT_JPEG
+                    ),
+                )
+            ]
+            audio.save()
+            return True
+    except Exception as e:
+        logger.warning(f"Netease Music plugin: mutagen cover failed: {e!s}")
+    return False
+
+
+FFMPEG_PYPI_JSON_URLS = (
+    "https://pypi.tuna.tsinghua.edu.cn/pypi/imageio-ffmpeg/json",
+    "https://mirrors.aliyun.com/pypi/web/json/imageio-ffmpeg",
+    "https://pypi.org/pypi/imageio-ffmpeg/json",
+)
+
+
+def _ffmpeg_platform_tag() -> Tuple[str, str]:
+    """返回 (imageio-ffmpeg 轮子平台标记, ffmpeg 可执行文件名)。"""
+    machine = platform.machine().lower()
+    arm = machine in ("aarch64", "arm64", "armv8l")
+    if sys.platform.startswith("win"):
+        if arm:
+            return "win_arm64", "ffmpeg.exe"
+        if machine in ("x86", "i386", "i686"):
+            return "win32", "ffmpeg.exe"
+        return "win_amd64", "ffmpeg.exe"
+    if sys.platform == "darwin":
+        return (
+            ("macosx_12_0_arm64" if arm else "macosx_10_13_x86_64"),
+            "ffmpeg",
+        )
+    return (
+        "manylinux_2_28_aarch64" if arm else "manylinux_2_28_x86_64",
+        "ffmpeg",
+    )
+
+
+def _extract_gzip_file(source: str, target: str) -> bool:
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        temp_path = target + ".extracting"
+        with gzip.open(source, "rb") as src, open(temp_path, "wb") as dst:
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+        os.replace(temp_path, target)
+        try:
+            os.chmod(target, 0o755)
+        except OSError:
+            pass
+        return True
+    except Exception as e:
+        logger.warning(f"Netease Music plugin: extract bundled ffmpeg failed: {e!s}")
+        try:
+            if os.path.exists(target + ".extracting"):
+                os.remove(target + ".extracting")
+        except OSError:
+            pass
         return False
 
 
-def _find_ffmpeg() -> Optional[str]:
+def _extract_xz_file(source: str, target: str) -> bool:
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        temp_path = target + ".extracting"
+        with lzma.open(source, "rb") as src, open(temp_path, "wb") as dst:
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+        os.replace(temp_path, target)
+        try:
+            os.chmod(target, 0o755)
+        except OSError:
+            pass
+        return True
+    except Exception as e:
+        logger.warning(f"Netease Music plugin: extract bundled ffmpeg failed: {e!s}")
+        try:
+            if os.path.exists(target + ".extracting"):
+                os.remove(target + ".extracting")
+        except OSError:
+            pass
+        return False
+
+
+def _find_bundled_ffmpeg(extract_dir: Optional[str] = None) -> Optional[str]:
+    """查找项目目录内嵌的 ffmpeg（直接二进制或 .gz 压缩包）。"""
+    base = os.path.dirname(os.path.abspath(__file__))
+    tag, exe_name = _ffmpeg_platform_tag()
+    exe_ext = ".exe" if exe_name.endswith(".exe") else ""
+    root = os.path.join(base, "ffmpeg")
+    direct_candidates = (
+        os.path.join(root, tag, exe_name),
+        os.path.join(root, tag, "ffmpeg" + exe_ext),
+        os.path.join(root, "bin", tag, exe_name),
+        os.path.join(root, "bin", "ffmpeg" + exe_ext),
+    )
+    for candidate in direct_candidates:
+        if os.path.isfile(candidate):
+            return candidate
+
+    compressed_candidates = (
+        os.path.join(root, tag + exe_ext + ".gz"),
+        os.path.join(root, tag + ".gz"),
+        os.path.join(root, "bin", tag + exe_ext + ".gz"),
+        os.path.join(root, "bin", tag + ".gz"),
+    )
+    for source in compressed_candidates:
+        if not os.path.isfile(source):
+            continue
+        target_root = extract_dir or os.path.join(root, ".cache")
+        target = os.path.join(target_root, "ffmpeg", tag, exe_name)
+        if not os.path.isfile(target):
+            if not _extract_gzip_file(source, target):
+                continue
+        return target
+
+    xz_candidates = (
+        os.path.join(root, tag + exe_ext + ".xz"),
+        os.path.join(root, tag + ".xz"),
+        os.path.join(root, "bin", tag + exe_ext + ".xz"),
+        os.path.join(root, "bin", tag + ".xz"),
+    )
+    for source in xz_candidates:
+        if not os.path.isfile(source):
+            continue
+        target_root = extract_dir or os.path.join(root, ".cache")
+        target = os.path.join(target_root, "ffmpeg", tag, exe_name)
+        if not os.path.isfile(target):
+            if not _extract_xz_file(source, target):
+                continue
+        return target
+    return None
+
+
+def _ffmpeg_has_mp3(path: str) -> bool:
+    try:
+        proc = subprocess.run(
+            [path, "-hide_banner", "-demuxers"],
+            capture_output=True, timeout=6,
+        )
+        return proc.returncode == 0 and b"mp3" in (proc.stdout or b"").lower()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _find_ffmpeg(extract_dir: Optional[str] = None) -> Optional[str]:
+    env_path = os.environ.get("FFMPEG_BINARY", "").strip()
+    if env_path and os.path.isfile(env_path):
+        return env_path
+
     if imageio_ffmpeg:
         try:
             path = imageio_ffmpeg.get_ffmpeg_exe()
@@ -306,7 +946,7 @@ def _find_ffmpeg() -> Optional[str]:
         except Exception:
             pass
     path = shutil.which("ffmpeg")
-    if path:
+    if path and _ffmpeg_has_mp3(path):
         return path
     candidates = [
         r"C:\ffmpeg\bin\ffmpeg.exe",
@@ -317,15 +957,119 @@ def _find_ffmpeg() -> Optional[str]:
         os.path.join(os.getcwd(), "ffmpeg", "bin", "ffmpeg.exe"),
     ]
     for candidate in candidates:
-        if os.path.isfile(candidate):
+        if os.path.isfile(candidate) and _ffmpeg_has_mp3(candidate):
             return candidate
-    try:
-        proc = subprocess.run(["ffmpeg", "-version"], capture_output=True, timeout=5)
-        if proc.returncode == 0:
-            return "ffmpeg"
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
+    bundled = _find_bundled_ffmpeg(extract_dir)
+    if bundled:
+        return bundled
     return None
+
+
+async def _download_ffmpeg_from_pypi(
+    session: aiohttp.ClientSession, data_dir: str
+) -> Optional[str]:
+    """下载当前平台的 imageio-ffmpeg 轮子，解出 ffmpeg 到插件数据目录。"""
+    tag, exe_name = _ffmpeg_platform_tag()
+    wheel_info: Optional[Dict[str, Any]] = None
+    for meta_url in FFMPEG_PYPI_JSON_URLS:
+        try:
+            timeout = aiohttp.ClientTimeout(total=30, sock_connect=10)
+            async with session.get(meta_url, timeout=timeout) as response:
+                if response.status != 200:
+                    continue
+                meta = await response.json(content_type=None)
+            urls = meta.get("urls") or []
+            for item in urls:
+                filename = str(item.get("filename") or "")
+                if (
+                    filename.endswith(".whl") and tag in filename and
+                    item.get("url")
+                ):
+                    wheel_info = {
+                        "url": item["url"],
+                        "filename": filename,
+                        "sha256": (item.get("digests") or {}).get("sha256", ""),
+                    }
+                    break
+            if wheel_info:
+                break
+        except Exception as e:
+            logger.debug(
+                f"Netease Music plugin: fetch ffmpeg metadata failed "
+                f"({meta_url}): {e!s}"
+            )
+    if not wheel_info:
+        return None
+
+    ffmpeg_root = os.path.join(data_dir, "ffmpeg")
+    target_dir = os.path.join(ffmpeg_root, tag)
+    target = os.path.join(target_dir, exe_name)
+    if os.path.isfile(target):
+        return target
+    try:
+        os.makedirs(ffmpeg_root, exist_ok=True)
+    except OSError as e:
+        logger.warning(f"Netease Music plugin: create ffmpeg dir failed: {e!s}")
+        return None
+
+    wheel_path = os.path.join(ffmpeg_root, wheel_info["filename"])
+    part_path = wheel_path + ".part"
+    logger.info(
+        "Netease Music plugin: downloading ffmpeg for "
+        f"{tag} from {wheel_info['url']}"
+    )
+    try:
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=300)
+        async with session.get(wheel_info["url"], timeout=timeout) as response:
+            if response.status != 200:
+                logger.warning(
+                    f"Netease Music plugin: ffmpeg download HTTP {response.status}"
+                )
+                return None
+            digest = hashlib.sha256()
+            with open(part_path, "wb") as f:
+                async for chunk in response.content.iter_chunked(128 * 1024):
+                    if chunk:
+                        f.write(chunk)
+                        digest.update(chunk)
+        expected = wheel_info.get("sha256") or ""
+        if expected and digest.hexdigest().lower() != expected.lower():
+            logger.warning("Netease Music plugin: ffmpeg wheel checksum mismatch")
+            return None
+        os.replace(part_path, wheel_path)
+
+        os.makedirs(target_dir, exist_ok=True)
+        temp_target = target + ".extracting"
+        with zipfile.ZipFile(wheel_path) as archive:
+            member = next(
+                (
+                    name for name in archive.namelist()
+                    if "/binaries/ffmpeg" in name and not name.endswith("/")
+                ),
+                None,
+            )
+            if not member:
+                logger.warning("Netease Music plugin: ffmpeg wheel has no binary")
+                return None
+            with archive.open(member) as src, open(temp_target, "wb") as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+        os.replace(temp_target, target)
+        try:
+            os.chmod(target, 0o755)
+        except OSError:
+            pass
+        logger.info(f"Netease Music plugin: ffmpeg downloaded to {target}")
+        return target
+    except Exception as e:
+        logger.warning(f"Netease Music plugin: download ffmpeg failed: {e!s}")
+        return None
+    finally:
+        for leftover in (part_path, wheel_path):
+            try:
+                if os.path.exists(leftover):
+                    os.remove(leftover)
+            except OSError:
+                pass
 
 
 def _clean_cookie(cookie: str) -> str:
@@ -388,7 +1132,16 @@ class NeteaseMusicAPI:
     async def get_lyrics(self, song_id: int, cookie: str = "") -> Dict[str, Any]:
         clean_cookie = _clean_cookie(cookie)
         url = f"{self.base_url}/lyric"
-        params = {"id": str(song_id)}
+        # 要求接口同时返回 YRC 逐字歌词与翻译，老接口会忽略不认识的参数。
+        params = {
+            "id": str(song_id),
+            "lv": "-1",
+            "kv": "-1",
+            "tv": "-1",
+            "rv": "-1",
+            "yv": "-1",
+            "yrc": "true",
+        }
         if clean_cookie:
             params["cookie"] = clean_cookie
         async with self.session.get(url, params=params) as r:
@@ -542,11 +1295,417 @@ class NeteaseMusicAPI:
         return False
 
 
+def _ffmetadata_escape(value: str) -> str:
+    """按 FFmpeg ffmetadata 规则转义值；换行写成反斜杠 + 真实换行。"""
+    text = (value or "").replace("\r\n", "\n").replace("\r", "\n")
+    out: List[str] = []
+    for char in text:
+        if char == "\\":
+            out.append("\\\\")
+        elif char in "=;#":
+            out.append("\\" + char)
+        elif char == "\n":
+            out.append("\\\n")
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def _make_qr_png_data_uri(text: str) -> Optional[str]:
+    """本地生成二维码 PNG（data URI），不依赖外部 API 或 Pillow。"""
+    if qrcode is None:
+        logger.warning("Netease Music plugin: qrcode package is not installed.")
+        return None
+    try:
+        qr = qrcode.QRCode(
+            version=None,
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=1,
+            border=0,
+        )
+        qr.add_data(text)
+        qr.make(fit=True)
+        matrix = qr.get_matrix()
+    except Exception as e:
+        logger.warning(f"Netease Music plugin: QR build failed: {e!s}")
+        return None
+
+    scale = 8
+    border = 4
+    modules = len(matrix)
+    size = (modules + border * 2) * scale
+    rows = bytearray()
+    for y in range(size):
+        rows.append(0)
+        my = y // scale - border
+        for x in range(size):
+            mx = x // scale - border
+            black = (
+                0 <= my < modules and 0 <= mx < modules and
+                bool(matrix[my][mx])
+            )
+            rows.append(0 if black else 255)
+
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload)) + kind + payload +
+            struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 0, 0, 0, 0)
+    png = (
+        b"\x89PNG\r\n\x1a\n" +
+        chunk(b"IHDR", ihdr) +
+        chunk(b"IDAT", zlib.compress(bytes(rows), 9)) +
+        chunk(b"IEND", b"")
+    )
+    return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+
+
+class NeteaseDirectAPI(NeteaseMusicAPI):
+    """内置直连网易云接口（WEAPI / EAPI），不再依赖外部 API 服务。
+
+    协议加解密来自 b-music；
+    对插件暴露的方法签名和返回结构与 NeteaseMusicAPI 保持一致。
+    """
+
+    is_direct = True
+    APP_VER = "3.1.44.205670"
+    DEVICE_ID = "85AB8BCFA09AAC6B2AB29B93E50D6106B4F62F1D00E04C8E4D0B"
+    OS_VER = "Microsoft-Windows-10-Home-China-build-22621-64bit"
+    CLIENT_SIGN = (
+        "A0:29:42:EA:F5:F6@@@303030305F303030305F303030305F303030315F363437395F41"
+        "3741305F464132305F30443046@@@@@@916b3d6e-c58d-47f7-a316-8f753e2a075a312"
+        "44077e6f6945327b380d9d975dbb7"
+    )
+    PC_UA = (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_6) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.1.2 "
+        "Safari/605.1.15"
+    )
+    CLIENT_UA = (
+        "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 "
+        "NeteaseMusicDesktop/3.1.44.205670"
+    )
+
+    def __init__(self, session: aiohttp.ClientSession):
+        super().__init__("https://music.163.com", session)
+        self._cookies: Dict[str, str] = {}
+
+    def _remember_cookie(self, cookie: str) -> None:
+        if not cookie:
+            return
+        for part in cookie.split(";"):
+            part = part.strip()
+            if not part or "=" not in part:
+                continue
+            key, value = part.split("=", 1)
+            key = key.strip()
+            if not key:
+                continue
+            if key.lower() in {
+                "path", "domain", "expires", "max-age", "secure",
+                "httponly", "samesite", "priority", "version",
+            }:
+                continue
+            self._cookies[key] = value.strip()
+
+    def _cookie_header(self, include_os: bool = True) -> str:
+        parts = [f"{key}={value}" for key, value in self._cookies.items() if key]
+        if include_os and not any(part.startswith("os=") for part in parts):
+            parts.append("os=pc")
+        return "; ".join(parts)
+
+    def _client_header(self) -> Dict[str, Any]:
+        header: Dict[str, Any] = {
+            "os": "pc",
+            "appver": self.APP_VER,
+            "deviceId": self.DEVICE_ID,
+            "requestId": str(random.randint(10000000, 99999999)),
+            "clientSign": self.CLIENT_SIGN,
+            "osver": self.OS_VER,
+            "Nm-GCore-Status": "1",
+        }
+        music_u = self._cookies.get("MUSIC_U")
+        music_a = self._cookies.get("MUSIC_A")
+        if music_u:
+            header["MUSIC_U"] = music_u
+        elif music_a:
+            header["MUSIC_A"] = music_a
+        csrf = self._cookies.get("__csrf")
+        if csrf:
+            header["__csrf"] = csrf
+        return header
+
+    def _save_response_cookies(self, response) -> None:
+        try:
+            headers = response.headers.getall("Set-Cookie", [])
+        except Exception:
+            headers = []
+        for header in headers:
+            self._remember_cookie(header.split(";", 1)[0])
+
+    async def _post_json(self, url: str, body: bytes, headers: Dict[str, str]) -> Dict[str, Any]:
+        async with self.session.post(url, data=body, headers=headers) as r:
+            raw = await r.read()
+            self._save_response_cookies(r)
+            if r.status >= 400:
+                text = raw[:500].decode("utf-8", "replace")
+                raise RuntimeError(f"HTTP {r.status}: {text}")
+        if not raw:
+            return {}
+        stripped = raw.lstrip()
+        if not (stripped[:1] in (b"{", b"[")):
+            if len(raw) % 16 == 0:
+                try:
+                    raw = eapi_decrypt_response(raw)
+                except Exception as e:
+                    logger.warning(f"Netease Music plugin: EAPI response decrypt failed: {e!s}")
+            stripped = raw.lstrip()
+            if not (stripped[:1] in (b"{", b"[")):
+                raise RuntimeError(
+                    "网易云接口返回了无法解析的内容: " +
+                    raw[:300].decode("utf-8", "replace")
+                )
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception as e:
+            raise RuntimeError(f"网易云接口 JSON 解析失败: {e!s}") from e
+        if not isinstance(data, dict):
+            raise RuntimeError(f"网易云接口返回了意外结构: {type(data).__name__}")
+        return data
+
+    async def _eapi(self, api_path: str, data: Optional[Dict[str, Any]] = None,
+                    cookie: str = "") -> Dict[str, Any]:
+        self._remember_cookie(cookie)
+        payload: Dict[str, Any] = dict(data or {})
+        payload["e_r"] = False
+        payload["https"] = "true"
+        payload["header"] = self._client_header()
+        json_payload = json.dumps(
+            payload, separators=(",", ":"), ensure_ascii=False
+        )
+        params = eapi_encrypt_request(api_path, json_payload)
+        subpath = (
+            api_path[len("/api/"):] if api_path.startswith("/api/")
+            else api_path.lstrip("/")
+        )
+        url = "https://interface.music.163.com/eapi/" + subpath
+        headers = {
+            "Accept": "*/*",
+            "User-Agent": self.CLIENT_UA,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": "orpheus://orpheus",
+            "MConfig-Info": (
+                '{"IuRPVVmc3WWul9fT":{"version":401408,"appver":"'
+                + self.APP_VER + '"}}'
+            ),
+            "MG-Product-Name": "music",
+            "Nm-GCore-Status": "1",
+        }
+        cookie_header = self._cookie_header()
+        if cookie_header:
+            headers["Cookie"] = cookie_header
+        return await self._post_json(
+            url, ("params=" + params).encode("utf-8"), headers
+        )
+
+    async def _weapi(self, api_path: str, data: Optional[Dict[str, Any]] = None,
+                     cookie: str = "") -> Dict[str, Any]:
+        self._remember_cookie(cookie)
+        json_payload = json.dumps(
+            data or {}, separators=(",", ":"), ensure_ascii=False
+        )
+        params, enc_sec_key = weapi_encrypt(json_payload)
+        body = urllib.parse.urlencode(
+            {"params": params, "encSecKey": enc_sec_key}
+        ).encode("utf-8")
+        subpath = (
+            api_path[len("/api/"):] if api_path.startswith("/api/")
+            else api_path.lstrip("/")
+        )
+        headers = {
+            "Accept": "*/*",
+            "User-Agent": self.PC_UA,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Referer": "https://music.163.com",
+        }
+        cookie_header = self._cookie_header()
+        if cookie_header:
+            headers["Cookie"] = cookie_header
+        return await self._post_json(
+            "https://music.163.com/weapi/" + subpath, body, headers
+        )
+
+    async def search_songs(self, keyword: str, limit: int) -> List[Dict[str, Any]]:
+        data = await self._eapi("/api/cloudsearch/pc", {
+            "s": keyword,
+            "type": 1,
+            "limit": int(limit),
+            "offset": 0,
+            "total": True,
+        })
+        result = data.get("result") or {}
+        songs = result.get("songs") or []
+        return songs if isinstance(songs, list) else []
+
+    async def search_artists(self, keyword: str, limit: int) -> List[Dict[str, Any]]:
+        data = await self._eapi("/api/cloudsearch/pc", {
+            "s": keyword,
+            "type": 100,
+            "limit": int(limit),
+            "offset": 0,
+            "total": True,
+        })
+        result = data.get("result") or {}
+        artists = result.get("artists") or []
+        return artists if isinstance(artists, list) else []
+
+    async def get_artist_top_songs(self, artist_id: int, limit: int) -> List[Dict[str, Any]]:
+        data = await self._eapi("/api/v1/artist/songs", {
+            "id": int(artist_id),
+            "private_cloud": "true",
+            "work_type": 1,
+            "order": "hot",
+            "offset": 0,
+            "limit": int(limit),
+        })
+        songs = data.get("songs") or []
+        return songs if isinstance(songs, list) else []
+
+    async def get_song_details(self, song_id: int, cookie: str = "") -> Optional[Dict[str, Any]]:
+        data = await self._eapi("/api/v3/song/detail", {
+            "c": json.dumps([{"id": int(song_id)}], separators=(",", ":")),
+        }, cookie)
+        songs = data.get("songs") or []
+        if not songs:
+            logger.warning(
+                "Netease Music plugin: direct song detail empty "
+                f"(id={song_id}, code={data.get('code')}, msg={data.get('msg', '')})"
+            )
+            return None
+        return songs[0]
+
+    async def get_lyrics(self, song_id: int, cookie: str = "") -> Dict[str, Any]:
+        return await self._eapi("/api/song/lyric/v1", {
+            "os": "pc",
+            "id": int(song_id),
+            "lv": -1,
+            "kv": -1,
+            "tv": -1,
+            "rv": -1,
+            "yv": -1,
+            "yrc": "true",
+            "showRole": "true",
+            "cp": "true",
+        }, cookie)
+
+    async def get_audio_url(self, song_id: int, quality: str,
+                            cookie: str = "") -> Optional[Dict[str, Any]]:
+        encode_type = (
+            "flac" if quality in (
+                "lossless", "hires", "jyeffect", "sky", "jymaster",
+                "vivid", "dolby",
+            ) else "mp3"
+        )
+        payload: Dict[str, Any] = {
+            "ids": json.dumps([int(song_id)], separators=(",", ":")),
+            "level": quality,
+            "encodeType": encode_type,
+        }
+        if quality == "sky":
+            payload["immerseType"] = "c51"
+        data = await self._eapi(
+            "/api/song/enhance/player/url/v1", payload, cookie
+        )
+        audio_list = data.get("data") or []
+        if not audio_list:
+            return {}
+        return audio_list[0]
+
+    async def qr_key(self) -> Optional[str]:
+        data = await self._eapi("/api/login/qrcode/unikey", {"type": 3})
+        key = data.get("unikey")
+        return str(key) if key else None
+
+    async def qr_create(self, key: str) -> Optional[str]:
+        link = "https://music.163.com/login?codekey=" + str(key)
+        return _make_qr_png_data_uri(link)
+
+    async def qr_check(self, key: str) -> Dict[str, Any]:
+        data = await self._eapi(
+            "/api/login/qrcode/client/login", {"key": str(key), "type": 3}
+        )
+        if data.get("code") == 803:
+            data["cookie"] = self._cookie_header(include_os=False)
+        return data
+
+    async def login_status(self, cookie: str) -> Dict[str, Any]:
+        data = await self._eapi("/api/w/nuser/account/get", {}, cookie)
+        return {
+            "code": data.get("code", 200),
+            "data": {
+                "profile": data.get("profile"),
+                "account": data.get("account"),
+            },
+        }
+
+    async def get_user_playlists(self, uid: int, cookie: str = "",
+                                 limit: int = 50) -> List[Dict[str, Any]]:
+        data = await self._weapi("/api/user/playlist", {
+            "uid": int(uid),
+            "limit": int(limit),
+            "offset": 0,
+            "includeVideo": True,
+        }, cookie)
+        playlists = data.get("playlist") or []
+        return playlists if isinstance(playlists, list) else []
+
+    async def get_playlist_detail(self, playlist_id: int,
+                                  cookie: str = "") -> Optional[Dict[str, Any]]:
+        data = await self._eapi("/api/v6/playlist/detail", {
+            "id": int(playlist_id),
+            "n": 100000,
+            "s": 8,
+        }, cookie)
+        return data.get("playlist")
+
+    async def get_playlist_tracks(self, playlist_id: int, limit: int,
+                                  cookie: str = "") -> List[Dict[str, Any]]:
+        detail = await self.get_playlist_detail(playlist_id, cookie) or {}
+        track_ids: List[int] = []
+        for item in detail.get("trackIds") or []:
+            if isinstance(item, dict) and item.get("id"):
+                track_ids.append(int(item["id"]))
+            elif isinstance(item, (int, str)) and str(item).isdigit():
+                track_ids.append(int(item))
+        if not track_ids:
+            tracks = detail.get("tracks") or []
+            return tracks[:int(limit)] if isinstance(tracks, list) else []
+        track_ids = track_ids[:int(limit)]
+
+        songs: List[Dict[str, Any]] = []
+        for start in range(0, len(track_ids), 500):
+            chunk = track_ids[start:start + 500]
+            data = await self._eapi("/api/v3/song/detail", {
+                "c": json.dumps(
+                    [{"id": song_id} for song_id in chunk],
+                    separators=(",", ":"),
+                ),
+            }, cookie)
+            chunk_songs = data.get("songs") or []
+            if isinstance(chunk_songs, list):
+                songs.extend(chunk_songs)
+        return songs[:int(limit)]
+
+
 class Main(star.Star):
     def __init__(self, context, config: Optional[Dict[str, Any]] = None):
         super().__init__(context)
         self.config = config or {}
         self.config.setdefault("api_url", "http://127.0.0.1:3000")
+        self.config.setdefault("use_internal", True)
         self.config.setdefault("quality", "jymaster")
         self.config.setdefault("search_limit", 30)
         self.config.setdefault("page_size", 10)
@@ -555,17 +1714,39 @@ class Main(star.Star):
         # AstrBot 会把配置项的 schema 默认值写进配置，空字符串时回退到默认地址
         api_url = str(self.config.get("api_url") or "").strip()
         self.config["api_url"] = api_url or "http://127.0.0.1:3000"
+        raw_use_internal = self.config.get("use_internal", True)
+        if isinstance(raw_use_internal, str):
+            use_internal = raw_use_internal.strip().lower() not in (
+                "0", "false", "no", "off",
+            )
+        else:
+            use_internal = bool(raw_use_internal)
+        self.config["use_internal"] = use_internal
 
         self.waiting_users: Dict[str, Dict[str, Any]] = {}
         self.download_pending_recall: Dict[str, List[int]] = {}
+        self._pending_recall_times: Dict[int, float] = {}
+        self._recall_unsupported_warned = False
         self._session_timers: Dict[str, asyncio.Task] = {}
         self.download_timers: Dict[str, asyncio.Task] = {}
         self._vip_cache: Optional[Tuple[float, int]] = None
+        self._ttml_cache: Dict[int, str] = {}
+        self._ffmpeg_caps: Dict[Tuple[str, str], bool] = {}
 
         self.http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60))
-        self.api = NeteaseMusicAPI(self.config["api_url"], self.http_session)
+        if use_internal:
+            self.api = NeteaseDirectAPI(self.http_session)
+        else:
+            self.api = NeteaseMusicAPI(self.config["api_url"], self.http_session)
+        self.qqmusic = QQMusicLyricsClient(self.http_session)
 
-        self._ffmpeg_path = _find_ffmpeg()
+        # 按 AstrBot 规范统一使用插件数据目录，避免系统临时目录被系统清理后
+        # 路径失效（Windows 下会抛 WinError 3），也方便随插件一起备份/删除
+        self.data_dir = star.StarTools.get_data_dir("astrbot_plugin_163music")
+        self.temp_dir = os.path.join(str(self.data_dir), "temp")
+        self._ensure_temp_dir()
+
+        self._ffmpeg_path = _find_ffmpeg(str(self.data_dir))
         if self._ffmpeg_path:
             ffmpeg_dir = os.path.dirname(self._ffmpeg_path)
             current_path = os.environ.get("PATH", "")
@@ -576,11 +1757,6 @@ class Main(star.Star):
             logger.warning("Netease Music plugin: ffmpeg not found.")
 
         self.cleanup_task: Optional[asyncio.Task] = None
-        # 按 AstrBot 规范统一使用插件数据目录，避免系统临时目录被系统清理后
-        # 路径失效（Windows 下会抛 WinError 3），也方便随插件一起备份/删除
-        self.data_dir = star.StarTools.get_data_dir("astrbot_plugin_163music")
-        self.temp_dir = os.path.join(str(self.data_dir), "temp")
-        self._ensure_temp_dir()
 
         self._qr_task: Optional[asyncio.Task] = None
         self._qr_phase: str = "idle"
@@ -624,6 +1800,50 @@ class Main(star.Star):
     def _temp_path(self, filename: str) -> str:
         """生成临时文件路径，并保证父目录存在。"""
         return os.path.join(self._ensure_temp_dir(), filename)
+
+    def _apply_ffmpeg_path(self, path: str) -> None:
+        if not path:
+            return
+        self._ffmpeg_path = path
+        ffmpeg_dir = os.path.dirname(path)
+        current_path = os.environ.get("PATH", "")
+        if ffmpeg_dir and ffmpeg_dir not in current_path:
+            os.environ["PATH"] = ffmpeg_dir + os.pathsep + current_path
+        logger.info(f"Netease Music plugin: ffmpeg ready at {path}")
+
+    def _ffmpeg_supports(self, flag: str, token: str) -> bool:
+        """检查当前 ffmpeg 是否编入了某个格式 / 滤镜 / 编解码器。"""
+        if not self._ffmpeg_path:
+            return False
+        key = (flag, token)
+        cached = self._ffmpeg_caps.get(key)
+        if cached is not None:
+            return cached
+        supported = False
+        try:
+            proc = subprocess.run(
+                [self._ffmpeg_path, "-hide_banner", flag],
+                capture_output=True, timeout=8,
+            )
+            output = (proc.stdout or b"").decode("utf-8", "ignore").lower()
+            supported = proc.returncode == 0 and token.lower() in output
+        except (OSError, subprocess.SubprocessError):
+            supported = False
+        self._ffmpeg_caps[key] = supported
+        return supported
+
+    async def _decrypt_ncm_if_needed(self, path: str, ext: str) -> Tuple[str, str]:
+        """下载结果如果是 NCM，就用内置算法解开，返回音频路径与新扩展名。"""
+        if not path or not is_ncm_file(path):
+            return path, ext
+        try:
+            logger.info(f"Netease Music plugin: decrypting NCM file {path}")
+            new_path, _meta = await asyncio.to_thread(decrypt_ncm_file, path)
+            new_ext = os.path.splitext(new_path)[1] or ext
+            return new_path, new_ext
+        except Exception as e:
+            logger.warning(f"Netease Music plugin: decrypt NCM failed: {e!s}")
+            return path, ext
 
     async def _get_vip_type(self) -> int:
         """读取当前登录账号的 VIP 等级（缓存 10 分钟，避免频繁请求）。"""
@@ -787,9 +2007,24 @@ class Main(star.Star):
             return False
         try:
             api = self._get_cqhttp_client(event)
-            if api is not None:
-                await api.call_action("delete_msg", message_id=message_id)
-                return True
+            if api is None:
+                if not self._recall_unsupported_warned:
+                    self._recall_unsupported_warned = True
+                    logger.warning(
+                        "Netease Music plugin: current platform does not support "
+                        "message recall, cleanup will be skipped."
+                    )
+                return False
+            res = await api.call_action("delete_msg", message_id=message_id)
+            if isinstance(res, dict):
+                status = str(res.get("status", "")).lower()
+                retcode = res.get("retcode")
+                if status == "failed" or (retcode is not None and int(retcode) != 0):
+                    logger.warning(
+                        f"Netease Music plugin: recall {message_id} rejected: {res}"
+                    )
+                    return False
+            return True
         except Exception as e:
             logger.warning(f"Netease Music plugin: failed to recall {message_id}: {e!s}")
         return False
@@ -805,7 +2040,9 @@ class Main(star.Star):
             return
         try:
             sid = event.get_session_id()
-            self.download_pending_recall.setdefault(sid, []).append(int(msg_id))
+            mid = int(msg_id)
+            self.download_pending_recall.setdefault(sid, []).append(mid)
+            self._pending_recall_times[mid] = time.time()
         except Exception:
             pass
 
@@ -832,6 +2069,7 @@ class Main(star.Star):
         count = 0
         for mid in unique_ids:
             ok = await self._recall(event, mid)
+            self._pending_recall_times.pop(int(mid), None)
             if ok:
                 count += 1
         return count
@@ -849,19 +2087,90 @@ class Main(star.Star):
             else:
                 recall_ids.append(int(mid))
         self.download_pending_recall[sid] = remaining
+        for mid in recall_ids:
+            self._pending_recall_times.pop(mid, None)
         return await self._recall_ids(event, recall_ids)
 
     async def _recall_ids(self, event: AstrMessageEvent, msg_ids: List[Optional[int]]) -> int:
-        """按顺序撤回一组消息（自动去重、跳过空值）。"""
+        """按顺序撤回一组消息（自动去重、跳过空值）。
+
+        QQ 对连续撤回有频率限制，一次撤太多会只成功最后几条。这里分批撤退：
+        每条之间留间隔，失败的等一会儿再补，最多补两轮。
+        """
         seen = set()
-        count = 0
+        pending: List[int] = []
         for mid in msg_ids:
             if not mid or mid in seen:
                 continue
             seen.add(mid)
-            if await self._recall(event, mid):
-                count += 1
+            pending.append(int(mid))
+        if not pending:
+            return 0
+        if self._get_cqhttp_client(event) is None:
+            if not self._recall_unsupported_warned:
+                self._recall_unsupported_warned = True
+                logger.warning(
+                    "Netease Music plugin: current platform does not support "
+                    "message recall, cleanup will be skipped."
+                )
+            return 0
+
+        count = 0
+        for attempt in range(3):
+            if not pending:
+                break
+            if attempt > 0:
+                await asyncio.sleep(1.5 * attempt)
+            failed: List[int] = []
+            for mid in pending:
+                if await self._recall(event, mid):
+                    count += 1
+                else:
+                    failed.append(mid)
+                await asyncio.sleep(0.35)
+            pending = failed
+        if pending:
+            logger.warning(
+                f"Netease Music plugin: {len(pending)} message(s) could not be recalled: {pending}"
+            )
         return count
+
+    async def _flush_expired_pending(self, event: AstrMessageEvent, max_age: int = 100) -> int:
+        """把快到平台撤回时限的提示先撤掉，剩下的留到整批下载完再统一撤回。
+
+        QQ 群消息约 2 分钟内可撤回，批量下载超过这个时间时要提前收掉旧提示，
+        否则最后统一撤回时旧消息已经过期。
+        """
+        sid = event.get_session_id()
+        pending = self.download_pending_recall.get(sid) or []
+        if not pending:
+            return 0
+        now = time.time()
+        expired: List[int] = []
+        remaining: List[int] = []
+        for mid in pending:
+            mid_int = int(mid)
+            sent_at = self._pending_recall_times.get(mid_int, now)
+            if now - sent_at > max_age:
+                expired.append(mid_int)
+            else:
+                remaining.append(mid_int)
+        if not expired:
+            return 0
+        self.download_pending_recall[sid] = remaining
+        for mid in expired:
+            self._pending_recall_times.pop(mid, None)
+        return await self._recall_ids(event, expired)
+
+    async def _recall_and_forget(self, event: AstrMessageEvent, msg_id: Optional[int]) -> bool:
+        """撤回单条消息，并从待撤回列表里移除，避免之后重复撤回。"""
+        if not msg_id:
+            return False
+        sid = event.get_session_id()
+        pending = self.download_pending_recall.get(sid) or []
+        self.download_pending_recall[sid] = [m for m in pending if int(m) != int(msg_id)]
+        self._pending_recall_times.pop(int(msg_id), None)
+        return await self._recall(event, msg_id)
 
     def _load_saved_cookie(self):
         if self.config.get("cookie"):
@@ -886,6 +2195,20 @@ class Main(star.Star):
     async def initialize(self):
         self.cleanup_task = asyncio.create_task(self._periodic_cleanup())
         logger.info("Netease Music plugin: cleanup task started.")
+        if not self._ffmpeg_path:
+            try:
+                path = await _download_ffmpeg_from_pypi(
+                    self.http_session, str(self.data_dir)
+                )
+                if path:
+                    self._apply_ffmpeg_path(path)
+            except Exception as e:
+                logger.warning(
+                    f"Netease Music plugin: prepare ffmpeg failed: {e!s}"
+                )
+        if getattr(self.api, "is_direct", False):
+            logger.info("Netease Music plugin: using built-in NetEase direct API.")
+            return
         try:
             timeout = aiohttp.ClientTimeout(total=10)
             async with self.http_session.get(self.api.base_url, timeout=timeout) as r:
@@ -1057,7 +2380,7 @@ class Main(star.Star):
     async def _download_timeout_watchdog(self, session_id: str):
         """下载会话看门狗：100 秒没有新的点歌/下载操作时收尾。
 
-        收尾时撤回中间提示，但保留歌曲文件与当前歌曲列表。
+        收尾时把列表、选择提示、中间提示和用户指令全部撤回，只保留歌曲文件。
         """
         try:
             while True:
@@ -1080,23 +2403,24 @@ class Main(star.Star):
                     self.download_pending_recall.pop(session_id, None)
                     return
 
-                keep_ids: List[Optional[int]] = [us.get("msg_id")]
-                keep_ids.extend(us.get("list_msg_ids") or [])
-                # 先清理中间消息，保留歌曲文件和当前列表
-                await self._recall_pending_except(event, keep_ids)
+                # 超时后列表和选择提示都已经点不动了：全部撤回，只保留歌曲文件。
+                # 歌曲列表不经过 _send_download_msg，需要单独撤回。
+                list_ids: List[Optional[int]] = list(us.get("list_msg_ids") or [])
+                if not list_ids and us.get("msg_id"):
+                    list_ids = [us.get("msg_id")]
+                await self._recall_ids(event, list_ids)
                 # 撤回期间如果主人已经开了新会话，就不要动新会话的待撤回消息
                 if self.waiting_users.get(session_id) is not None:
                     return
-                # 列表保留给主人查看，不再参与后续撤回
+                # 列表可能同时记在待撤回列表里，去重避免重复撤回
+                list_id_set = {int(mid) for mid in list_ids if mid}
+                if list_id_set:
+                    pending = self.download_pending_recall.get(session_id) or []
+                    self.download_pending_recall[session_id] = [
+                        mid for mid in pending if int(mid) not in list_id_set
+                    ]
+                await self._recall_pending_except(event, [])
                 self.download_pending_recall.pop(session_id, None)
-                try:
-                    await event.send(MessageChain([Plain(
-                        "喵~ 已经 100 秒没有新的下载请求啦，本喵先收工喵。\n"
-                        "中间消息已经收好，歌曲文件和列表给主人留着~\n"
-                        "还想下载的话，重新 /163下载 就好啦！ (=^･ω･^=)"
-                    )]))
-                except Exception as e:
-                    logger.warning(f"Netease Music plugin: download timeout end msg failed: {e!s}")
                 return
         except asyncio.CancelledError:
             pass
@@ -1127,6 +2451,21 @@ class Main(star.Star):
         if song.get("artists"):
             return " / ".join(a.get("name", "") for a in song["artists"])
         return " / ".join(ar.get("name", "") for ar in (song.get("ar") or []))
+
+    @staticmethod
+    def _song_artist_list(song: Dict[str, Any]) -> List[str]:
+        artists = song.get("ar") or song.get("artists") or []
+        names: List[str] = []
+        for artist in artists:
+            if not isinstance(artist, dict):
+                continue
+            name = artist.get("name")
+            if name:
+                names.append(str(name))
+            for alias in artist.get("alias") or artist.get("alia") or []:
+                if alias and str(alias) not in names:
+                    names.append(str(alias))
+        return names
 
     @staticmethod
     def _song_album(song: Dict[str, Any]) -> str:
@@ -1164,7 +2503,7 @@ class Main(star.Star):
             "  回复 *         本喵就收爪休息喵\n"
             "  点歌 1 分 50 秒、下载 100 秒没新操作，\n"
             "  本喵会自动清理中间消息并收爪下班喵\n"
-            "  下载的歌曲文件和当前列表会保留喵\n"
+            "  下载结束后只保留歌曲文件喵\n"
             "\n"
             "【登录】\n"
             "  /login     扫「喵之契约」二维码（主人专属）\n"
@@ -1176,7 +2515,7 @@ class Main(star.Star):
             "  · 本喵默认叼「超清母带」级别的鱼，\n"
             "    项圈等级不够时自动换成当前能叼动\n"
             "    的最肥美的一条喵（VIP自动降级）\n"
-            "  · 下载的歌会把封面、歌名、歌手、歌词\n"
+            "  · 下载的歌会把封面、歌名、歌手、逐字歌词\n"
             "    像藏小鱼干一样仔细藏进文件里喵\n"
             "  · 搜索数量、每页数量、最大抓取数\n"
             "    都能在插件配置里调整喵\n"
@@ -1440,7 +2779,7 @@ class Main(star.Star):
             else:
                 await self.search_artists_and_show(event, us["keyword"])
             # 新列表出来之后再撤回旧提示与用户指令，避免出现空窗
-            await self._recall(event, us.get("msg_id"))
+            await self._recall_and_forget(event, us.get("msg_id"))
             await self._recall_user_message(event)
             return
 
@@ -1453,7 +2792,7 @@ class Main(star.Star):
             self._stop_song_timer(session_id)
             self.waiting_users.pop(session_id, None)
             await self.show_artist_top_songs(event, artists[num - 1])
-            await self._recall(event, us.get("msg_id"))
+            await self._recall_and_forget(event, us.get("msg_id"))
             await self._recall_user_message(event)
             return
 
@@ -1481,7 +2820,7 @@ class Main(star.Star):
                 await self._show_download_artists(event, keyword)
             else:
                 await self._show_download_songs(event, keyword)
-            await self._recall(event, us.get("msg_id"))
+            await self._recall_and_forget(event, us.get("msg_id"))
             await self._recall_user_message(event)
             return
 
@@ -1494,7 +2833,7 @@ class Main(star.Star):
             self._stop_download_timer(session_id)
             self.waiting_users.pop(session_id, None)
             await self._start_download_artist_tracks(event, artists[num - 1])
-            await self._recall(event, us.get("msg_id"))
+            await self._recall_and_forget(event, us.get("msg_id"))
             await self._recall_user_message(event)
             return
 
@@ -1523,6 +2862,10 @@ class Main(star.Star):
                 for num in nums:
                     if 1 <= num <= len(tracks):
                         await self.download_selected_track(event, tracks, num)
+                        # 批量下载较久时，先收掉接近撤回时限的提示
+                        await self._flush_expired_pending(event)
+                # 全部下完再统一撤回提示和数字消息，只留歌曲文件与列表
+                await self._recall_all_pending(event)
             finally:
                 if self.waiting_users.get(session_id) is us:
                     us["busy"] = False
@@ -1914,8 +3257,74 @@ class Main(star.Star):
             args.extend(["-metadata", f"lyrics={lyrics}"])
         return args
 
-    async def _fetch_lyrics_for_embedding(self, song_id: int) -> str:
-        """获取歌词（原文 + 翻译），失败时静默返回空字符串，不影响下载。"""
+    async def _fetch_ttml_for_embedding(self, song_id: int) -> str:
+        """无 YRC 时从 AMLL TTML 数据库补逐字歌词；失败返回空字符串。"""
+        cached = self._ttml_cache.get(song_id)
+        if cached is not None:
+            return cached
+        timeout = aiohttp.ClientTimeout(total=12, sock_connect=5, sock_read=8)
+        for base in AMLL_TTML_MIRRORS:
+            url = f"{base}{song_id}.ttml"
+            try:
+                async with self.http_session.get(url, timeout=timeout) as response:
+                    if response.status != 200:
+                        continue
+                    text = await response.text(errors="ignore")
+                if "<tt" in text[:4096] or "<tt" in text:
+                    if len(self._ttml_cache) >= 128:
+                        try:
+                            self._ttml_cache.pop(next(iter(self._ttml_cache)))
+                        except (StopIteration, KeyError):
+                            pass
+                    self._ttml_cache[song_id] = text
+                    return text
+            except Exception as e:
+                logger.debug(
+                    f"Netease Music plugin: fetch TTML failed ({url}): {e!s}"
+                )
+        self._ttml_cache[song_id] = ""
+        return ""
+
+    async def _fetch_qq_lyrics_for_embedding(
+        self, song_details: Optional[Dict[str, Any]], duration_ms: int
+    ) -> str:
+        """在前两个来源都不完整时，从 QQ 音乐补逐字歌词。"""
+        if not song_details:
+            return ""
+        title = str(song_details.get("name") or "").strip()
+        if not title:
+            return ""
+        artists = self._song_artist_list(song_details)
+        album = self._song_album(song_details)
+        if album == "未知专辑":
+            album = ""
+        try:
+            best = await self.qqmusic.find_best_song(
+                title, artists, album, int(duration_ms or 0)
+            )
+            if not best:
+                return ""
+            qrc_text, trans = await self.qqmusic.fetch_lyrics(best)
+        except Exception as e:
+            logger.warning(f"Netease Music plugin: QQ Music lyric failed: {e!s}")
+            return ""
+        if not qrc_text:
+            return ""
+        merged = _build_enhanced_lrc_from_qrc(qrc_text, trans)
+        if not merged:
+            merged = _merge_lrc_lyrics(qrc_text, trans)
+        if merged:
+            logger.info(
+                "Netease Music plugin: used QQ Music lyric fallback "
+                f"(song_id={song_details.get('id')}, qq={best.get('title')})"
+            )
+        return merged
+
+    async def _fetch_lyrics_for_embedding(
+        self, song_id: int,
+        song_details: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """获取歌词（原文 + 翻译 + 逐字），失败时静默返回空字符串。"""
         try:
             data = await self.api.get_lyrics(song_id, self.config.get("cookie", ""))
         except Exception as e:
@@ -1923,34 +3332,80 @@ class Main(star.Star):
             return ""
         if not isinstance(data, dict):
             return ""
+        if song_details is None:
+            try:
+                song_details = await self.api.get_song_details(
+                    song_id, self.config.get("cookie", "")
+                )
+            except Exception:
+                song_details = None
 
-        original = ""
-        for key in ("lrc", "klyric", "yrc"):
+        def node_lyric(key: str) -> str:
             node = data.get(key)
             if isinstance(node, dict):
                 lyric = node.get("lyric")
                 if isinstance(lyric, str) and lyric.strip():
-                    original = lyric
-                    break
-
-        translation = ""
-        node = data.get("tlyric")
-        if isinstance(node, dict):
-            lyric = node.get("lyric")
-            if isinstance(lyric, str):
-                translation = lyric
-
-        if not original:
-            original = translation
-            translation = ""
-        if not original:
+                    return lyric
             return ""
 
-        merged = _merge_lrc_lyrics(original, translation)
+        lrc_text = node_lyric("lrc")
+        yrc_text = node_lyric("yrc")
+        klyric_text = node_lyric("klyric")
+        translation = ""
+        for key in ("ytlrc", "ttlrc", "tlyric"):
+            translation = node_lyric(key)
+            if translation:
+                break
+
+        duration_ms = int(self._song_duration(song_details or {}) or 0)
+        netease_word = ""
+        if yrc_text:
+            netease_word = _build_enhanced_lrc(yrc_text, translation)
+        netease_line = ""
+        line_source = lrc_text or klyric_text
+        if line_source:
+            netease_line = _merge_lrc_lyrics(line_source, translation)
+        elif translation and not netease_word:
+            netease_line = _merge_lrc_lyrics(translation, "")
+
+        merged = ""
+        if _lyric_is_complete(netease_word, duration_ms, require_words=True):
+            merged = netease_word
+        else:
+            ttml_text = await self._fetch_ttml_for_embedding(song_id)
+            amll_word = ""
+            if ttml_text:
+                amll_word = _build_enhanced_lrc_from_ttml(
+                    ttml_text, translation
+                )
+            if _lyric_is_complete(amll_word, duration_ms, require_words=True):
+                merged = amll_word
+            else:
+                qq_lyrics = await self._fetch_qq_lyrics_for_embedding(
+                    song_details, duration_ms
+                )
+                if _lyric_is_complete(qq_lyrics, duration_ms, require_words=True):
+                    merged = qq_lyrics
+                else:
+                    candidates = [
+                        text for text in (
+                            qq_lyrics, netease_word, amll_word, netease_line
+                        ) if text
+                    ]
+                    if candidates:
+                        merged = max(
+                            candidates,
+                            key=lambda text: _lyric_quality(text, duration_ms),
+                        )
+                    else:
+                        merged = translation
+        if not merged:
+            return ""
+
         merged = merged.replace("\x00", "").strip()
-        # 防止极端超长歌词撑爆 Windows 命令行参数上限
-        if len(merged) > 30000:
-            merged = merged[:30000]
+        # 逐字歌词比普通 LRC 长得多；MP3 走 USLT 帧，不受命令行长度限制。
+        if len(merged) > 60000:
+            merged = merged[:60000]
         return merged
 
     async def _embed_tags(self, audio_path: str, title: str, artists: str, album: str,
@@ -1961,203 +3416,272 @@ class Main(star.Star):
         # ffmpeg 7.x 的 -metadata lyrics 在 MP3 中会写成 TXXX(USLT)，
         # 播放器不识别；MP3 改为 ffmpeg 处理完后直接写标准 USLT 帧。
         is_mp3 = ext.lower() == ".mp3"
-        ffmpeg_lyrics = "" if (lyrics and is_mp3) else lyrics
-        metadata_args = self._metadata_args(title, artists, album, ffmpeg_lyrics)
-
-        if cover_path and os.path.isfile(cover_path):
-            tagged_with_cover = audio_path + ".tagged_cover" + ext
-            cmd_cover = [
-                self._ffmpeg_path,
-                "-i", audio_path,
-                "-i", cover_path,
-                "-map", "0:a",
-                "-map", "1:v",
-                "-c:a", "copy",
-                "-c:v", "mjpeg",
-            ]
-            if ext.lower() == ".mp3":
-                cmd_cover += ["-id3v2_version", "3"]
-            cmd_cover += [
-                *metadata_args,
-                "-metadata:s:v", "title=Album cover",
-                "-metadata:s:v", "comment=Cover (front)",
-                "-y", tagged_with_cover,
-            ]
+        cover_embedded = False
+        use_ffmpeg_cover = bool(
+            cover_path and os.path.isfile(cover_path) and
+            self._ffmpeg_supports("-decoders", "mjpeg") and
+            self._ffmpeg_supports("-encoders", "mjpeg")
+        )
+        metadata_file: Optional[str] = None
+        cli_lyrics = "" if is_mp3 else lyrics
+        if (
+            cli_lyrics and len(cli_lyrics) > 28000 and
+            not self._ffmpeg_supports("-formats", "ffmetadata")
+        ):
+            # 精简 ffmpeg 没有 ffmetadata 输入，只能走命令行参数；
+            # 截短到 Windows 命令行可以承受的长度。
+            cli_lyrics = cli_lyrics[:28000]
+        metadata_args = self._metadata_args(title, artists, album, cli_lyrics)
+        # 逐字歌词比普通 LRC 长很多，非 MP3 格式用 ffmetadata 文件传给 ffmpeg，
+        # 避免 Windows 命令行长度上限把歌词截断。
+        if (
+            lyrics and not is_mp3 and
+            self._ffmpeg_supports("-formats", "ffmetadata")
+        ):
+            metadata_file = audio_path + ".ffmetadata.txt"
             try:
-                process = await asyncio.create_subprocess_exec(
-                    *cmd_cover, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                with open(metadata_file, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(";FFMETADATA1\n")
+                    f.write("title=" + _ffmetadata_escape(title) + "\n")
+                    f.write("artist=" + _ffmetadata_escape(artists) + "\n")
+                    f.write("album=" + _ffmetadata_escape(album) + "\n")
+                    f.write("lyrics=" + _ffmetadata_escape(lyrics) + "\n")
+                metadata_args = []
+            except OSError as e:
+                logger.warning(
+                    f"Netease Music plugin: write ffmetadata failed: {e!s}"
                 )
-                _, stderr = await process.communicate()
-                if process.returncode == 0 and os.path.exists(tagged_with_cover) and os.path.getsize(tagged_with_cover) > 0:
-                    os.replace(tagged_with_cover, audio_path)
-                    if lyrics and is_mp3 and not _write_mp3_uslt(audio_path, lyrics):
-                        return False
-                    return True
+                metadata_file = None
+
+        try:
+            if use_ffmpeg_cover:
+                tagged_with_cover = audio_path + ".tagged_cover" + ext
+                cmd_cover = [
+                    self._ffmpeg_path,
+                    "-i", audio_path,
+                    "-i", cover_path,
+                ]
+                if metadata_file:
+                    cmd_cover += ["-f", "ffmetadata", "-i", metadata_file]
+                cmd_cover += ["-map", "0:a", "-map", "1:v"]
+                if metadata_file:
+                    cmd_cover += ["-map_metadata", "2"]
                 else:
+                    cmd_cover += metadata_args
+                cmd_cover += ["-c:a", "copy", "-c:v", "mjpeg"]
+                cmd_cover += ["-disposition:v", "attached_pic"]
+                if ext.lower() == ".mp3":
+                    cmd_cover += ["-id3v2_version", "3"]
+                cmd_cover += [
+                    "-metadata:s:v", "title=Album cover",
+                    "-metadata:s:v", "comment=Cover (front)",
+                    "-y", tagged_with_cover,
+                ]
+                try:
+                    process = await asyncio.create_subprocess_exec(
+                        *cmd_cover, stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE
+                    )
+                    _, stderr = await process.communicate()
+                    if (
+                        process.returncode == 0 and
+                        os.path.exists(tagged_with_cover) and
+                        os.path.getsize(tagged_with_cover) > 0
+                    ):
+                        os.replace(tagged_with_cover, audio_path)
+                        cover_embedded = True
+                        if lyrics and is_mp3 and not _write_mp3_uslt(audio_path, lyrics):
+                            return False
+                        return True
                     err = stderr.decode(errors="ignore") if stderr else "unknown"
-                    logger.warning(f"Netease Music plugin: cover embed failed: {err[:200]}")
+                    logger.warning(
+                        f"Netease Music plugin: cover embed failed: {err[:200]}"
+                    )
                     if os.path.exists(tagged_with_cover):
                         try:
                             os.remove(tagged_with_cover)
                         except Exception:
                             pass
-            except Exception as e:
-                logger.warning(f"Netease Music plugin: cover embed error: {e!s}")
+                except Exception as e:
+                    logger.warning(
+                        f"Netease Music plugin: cover embed error: {e!s}"
+                    )
 
-        tagged_text = audio_path + ".tagged_text" + ext
-        cmd_text = [
-            self._ffmpeg_path,
-            "-i", audio_path,
-            *metadata_args,
-            "-codec", "copy",
-        ]
-        if ext.lower() == ".mp3":
-            cmd_text += ["-id3v2_version", "3"]
-        cmd_text += ["-y", tagged_text]
-        try:
-            process = await asyncio.create_subprocess_exec(
-                *cmd_text, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-            )
-            _, stderr = await process.communicate()
-            if process.returncode == 0 and os.path.exists(tagged_text) and os.path.getsize(tagged_text) > 0:
-                os.replace(tagged_text, audio_path)
-                if lyrics and is_mp3 and not _write_mp3_uslt(audio_path, lyrics):
-                    return False
-                return True
+            tagged_text = audio_path + ".tagged_text" + ext
+            cmd_text = [self._ffmpeg_path, "-i", audio_path]
+            if metadata_file:
+                cmd_text += [
+                    "-f", "ffmetadata", "-i", metadata_file,
+                    "-map", "0:a", "-map_metadata", "1",
+                ]
             else:
-                err = stderr.decode(errors="ignore") if stderr else "unknown"
-                logger.warning(f"Netease Music plugin: text tag failed: {err[:200]}")
-        except Exception as e:
-            logger.warning(f"Netease Music plugin: text tag error: {e!s}")
-        finally:
+                cmd_text += metadata_args
+            cmd_text += ["-codec", "copy"]
+            if ext.lower() == ".mp3":
+                cmd_text += ["-id3v2_version", "3"]
+            cmd_text += ["-y", tagged_text]
             try:
-                if os.path.exists(tagged_text):
-                    os.remove(tagged_text)
-            except Exception:
-                pass
+                process = await asyncio.create_subprocess_exec(
+                    *cmd_text, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE
+                )
+                _, stderr = await process.communicate()
+                if (
+                    process.returncode == 0 and
+                    os.path.exists(tagged_text) and
+                    os.path.getsize(tagged_text) > 0
+                ):
+                    os.replace(tagged_text, audio_path)
+                    if lyrics and is_mp3 and not _write_mp3_uslt(audio_path, lyrics):
+                        return False
+                    if (
+                        not cover_embedded and cover_path and
+                        os.path.isfile(cover_path)
+                    ):
+                        _embed_cover_with_mutagen(
+                            audio_path, cover_path, ext
+                        )
+                    return True
+                err = stderr.decode(errors="ignore") if stderr else "unknown"
+                logger.warning(
+                    f"Netease Music plugin: text tag failed: {err[:200]}"
+                )
+            except Exception as e:
+                logger.warning(f"Netease Music plugin: text tag error: {e!s}")
+            finally:
+                try:
+                    if os.path.exists(tagged_text):
+                        os.remove(tagged_text)
+                except Exception:
+                    pass
 
-        return False
+            return False
+        finally:
+            if metadata_file:
+                try:
+                    if os.path.exists(metadata_file):
+                        os.remove(metadata_file)
+                except Exception:
+                    pass
 
     async def download_selected_track(self, event: AstrMessageEvent, tracks: List[Dict[str, Any]], num: int):
-        notice_ids: List[Optional[int]] = []
+        if not (1 <= num <= len(tracks)):
+            await self._send_download_msg(event, MessageChain([Plain(f"喵？列表里没有第 {num} 首喵…主人再对对编号嘛？ (｀ω´)")]))
+            return
 
-        async def notice(text: str) -> None:
-            """发送下载提示并记录消息 ID，稍后统一撤回。"""
-            notice_ids.append(
-                await self._send_download_msg(event, MessageChain([Plain(text)]))
+        selected = tracks[num - 1]
+        song_id = selected.get("id")
+        if not song_id:
+            await self._send_download_msg(event, MessageChain([Plain("呜喵…这首歌没有ID，本喵叼不动它喵… (=;ω;=)")]))
+            return
+
+        temp_original: Optional[str] = None
+        temp_cover: Optional[str] = None
+        try:
+            song_details = await self.api.get_song_details(
+                song_id, self.config.get("cookie", "")
+            )
+            if not song_details:
+                # 部分 API 部署在未登录时 song/detail 会返回空列表，
+                # 这里退回列表项自带的元数据，保证还能继续取播放链接
+                logger.warning(
+                    "Netease Music plugin: song detail empty, fallback to list item "
+                    f"(id={song_id})"
+                )
+                song_details = selected if isinstance(selected, dict) else {}
+
+            try:
+                audio_info = await self.api.get_audio_url(
+                    song_id, "standard", self.config.get("cookie", "")
+                )
+            except Exception as e:
+                logger.warning(f"Netease Music plugin: get_audio_url error: {e!s}")
+                audio_info = None
+            if not audio_info or not audio_info.get("url"):
+                hint = _audio_unavailable_hint(audio_info or {})
+                logger.warning(
+                    f"Netease Music plugin: no audio for song {song_id}: {hint} "
+                    f"(info={audio_info}, has_cookie={bool(self.config.get('cookie'))})"
+                )
+                await self._send_download_msg(event, MessageChain([Plain(
+                    f"喵~ 第 {num} 首暂时叼不到链接…\n"
+                    f"（{hint}）\n"
+                    "本喵先跳过它啦~"
+                )]))
+                return
+
+            audio_url = audio_info["url"]
+            title = song_details.get("name") or f"第 {num} 首"
+            artists = self._song_artists(song_details) or "未知歌手"
+            album = self._song_album(song_details)
+            cover_url = (
+                song_details.get("al") or song_details.get("album") or {}
+            ).get("picUrl", "")
+            ext = os.path.splitext(urllib.parse.urlparse(audio_url).path)[1] or ".mp3"
+            temp_original = self._temp_path(f"{song_id}_{int(time.time())}{ext}")
+
+            await self._send_download_msg(event, MessageChain([Plain(
+                f"正在下载第 {num} 首：{title}\n请稍等一下喵~"
+            )]))
+
+            download_ok = await self.api.download_audio(audio_url, temp_original)
+            if not download_ok:
+                await self._send_download_msg(event, MessageChain([Plain(
+                    f"呜喵…第 {num} 首搬运失败了…是不是网线被别的猫咬了呀？ (=;ω;=)"
+                )]))
+                return
+
+            temp_original, ext = await self._decrypt_ncm_if_needed(temp_original, ext)
+
+            if cover_url and self._ffmpeg_path:
+                try:
+                    cover_bytes = await self.api.download_image(cover_url)
+                    if cover_bytes:
+                        temp_cover = self._temp_path(
+                            f"{song_id}_{int(time.time())}_cover.jpg"
+                        )
+                        with open(temp_cover, "wb") as f:
+                            f.write(cover_bytes)
+                except Exception as e:
+                    logger.warning(f"Netease Music plugin: cover download failed: {e!s}")
+                    temp_cover = None
+
+            lyrics = await self._fetch_lyrics_for_embedding(
+                song_id, song_details
+            )
+            tagged = await self._embed_tags(
+                temp_original, title, artists, album, temp_cover, ext, lyrics
             )
 
-        try:
-            if not (1 <= num <= len(tracks)):
-                await notice(f"喵？列表里没有第 {num} 首喵…主人再对对编号嘛？ (｀ω´)")
-                return
-
-            selected = tracks[num - 1]
-            song_id = selected.get("id")
-            if not song_id:
-                await notice("呜喵…这首歌没有ID，本喵叼不动它喵… (=;ω;=)")
-                return
-
-            temp_original: Optional[str] = None
-            temp_cover: Optional[str] = None
+            file_name = f"{title} - {artists}{ext}"
             try:
-                song_details = await self.api.get_song_details(
-                    song_id, self.config.get("cookie", "")
-                )
-                if not song_details:
-                    # 部分 API 部署在未登录时 song/detail 会返回空列表，
-                    # 这里退回列表项自带的元数据，保证还能继续取播放链接
-                    logger.warning(
-                        "Netease Music plugin: song detail empty, fallback to list item "
-                        f"(id={song_id})"
-                    )
-                    song_details = selected if isinstance(selected, dict) else {}
-
-                try:
-                    audio_info = await self.api.get_audio_url(
-                        song_id, "standard", self.config.get("cookie", "")
-                    )
-                except Exception as e:
-                    logger.warning(f"Netease Music plugin: get_audio_url error: {e!s}")
-                    audio_info = None
-                if not audio_info or not audio_info.get("url"):
-                    hint = _audio_unavailable_hint(audio_info or {})
-                    logger.warning(
-                        f"Netease Music plugin: no audio for song {song_id}: {hint} "
-                        f"(info={audio_info}, has_cookie={bool(self.config.get('cookie'))})"
-                    )
-                    await notice(
-                        f"喵~ 第 {num} 首暂时叼不到链接…\n（{hint}）\n本喵先跳过它啦~"
-                    )
-                    return
-
-                audio_url = audio_info["url"]
-                title = song_details.get("name") or f"第 {num} 首"
-                artists = self._song_artists(song_details) or "未知歌手"
-                album = self._song_album(song_details)
-                cover_url = (
-                    song_details.get("al") or song_details.get("album") or {}
-                ).get("picUrl", "")
-                ext = os.path.splitext(urllib.parse.urlparse(audio_url).path)[1] or ".mp3"
-                temp_original = self._temp_path(f"{song_id}_{int(time.time())}{ext}")
-
-                await notice(f"正在下载第 {num} 首：{title}\n请稍等一下喵~")
-
-                download_ok = await self.api.download_audio(audio_url, temp_original)
-                if not download_ok:
-                    await notice(
-                        f"呜喵…第 {num} 首搬运失败了…是不是网线被别的猫咬了呀？ (=;ω;=)"
-                    )
-                    return
-
-                if cover_url and self._ffmpeg_path:
-                    try:
-                        cover_bytes = await self.api.download_image(cover_url)
-                        if cover_bytes:
-                            temp_cover = self._temp_path(
-                                f"{song_id}_{int(time.time())}_cover.jpg"
-                            )
-                            with open(temp_cover, "wb") as f:
-                                f.write(cover_bytes)
-                    except Exception as e:
-                        logger.warning(f"Netease Music plugin: cover download failed: {e!s}")
-                        temp_cover = None
-
-                lyrics = await self._fetch_lyrics_for_embedding(song_id)
-                tagged = await self._embed_tags(
-                    temp_original, title, artists, album, temp_cover, ext, lyrics
-                )
-
-                file_name = f"{title} - {artists}{ext}"
-                try:
-                    await event.send(MessageChain([File(file=temp_original, name=file_name)]))
-                    lyrics_note = "（歌词已内嵌）" if (lyrics and tagged) else ""
-                    await notice(
-                        f"第 {num} 首完成：{title} - {artists}\n文件已发送喵~{lyrics_note}"
-                    )
-                except Exception as e:
-                    logger.warning(f"Netease Music plugin: send file failed: {e!s}")
-                    await notice(
-                        f"呜喵…第 {num} 首文件递不出去…\n可能被群门口的门卫拦住了喵… (=;ω;=)"
-                    )
-
+                await event.send(MessageChain([File(file=temp_original, name=file_name)]))
+                lyrics_note = "（歌词已内嵌）" if (lyrics and tagged) else ""
+                await self._send_download_msg(event, MessageChain([Plain(
+                    f"第 {num} 首完成：{title} - {artists}\n"
+                    f"文件已发送喵~{lyrics_note}"
+                )]))
             except Exception as e:
-                logger.error(f"Netease Music plugin: download failed: {e!s}", exc_info=True)
-                await notice(
-                    f"呜…搬运第 {num} 首的时候，\n本喵摔了个猫跟头喵…\n"
-                    f"({type(e).__name__}: {e!s})"
-                )
-            finally:
-                for fpath in (temp_original, temp_cover):
-                    if fpath and os.path.exists(fpath):
-                        try:
-                            os.remove(fpath)
-                        except Exception as e:
-                            logger.warning(f"Netease Music plugin: remove failed: {e!s}")
+                logger.warning(f"Netease Music plugin: send file failed: {e!s}")
+                await self._send_download_msg(event, MessageChain([Plain(
+                    f"呜喵…第 {num} 首文件递不出去…\n"
+                    "可能被群门口的门卫拦住了喵… (=;ω;=)"
+                )]))
+
+        except Exception as e:
+            logger.error(f"Netease Music plugin: download failed: {e!s}", exc_info=True)
+            await self._send_download_msg(event, MessageChain([Plain(
+                f"呜…搬运第 {num} 首的时候，\n"
+                f"本喵摔了个猫跟头喵…\n"
+                f"({type(e).__name__}: {e!s})"
+            )]))
         finally:
-            # 每首歌处理完就收回本次的下载提示，群里只保留歌曲文件；
-            # 这些消息仍留在待撤回列表里，* 结束时会再尝试一次
-            await self._recall_ids(event, notice_ids)
+            for fpath in (temp_original, temp_cover):
+                if fpath and os.path.exists(fpath):
+                    try:
+                        os.remove(fpath)
+                    except Exception as e:
+                        logger.warning(f"Netease Music plugin: remove failed: {e!s}")
 
     async def _play_selected_songs(self, event: AstrMessageEvent, songs: List[Dict[str, Any]],
                                    nums: List[int], us: Dict[str, Any]):
@@ -2192,18 +3716,14 @@ class Main(star.Star):
         await self._recall_ids(event, recall_ids)
 
         sent = [r for r in results if r["ok"]]
-        failed = [r for r in results if not r["ok"]]
         if sent:
-            lines = ["全部叼完啦！这次的战利品喵："]
-            for idx, r in enumerate(results, 1):
-                note = f" {r['note']}" if r["note"] else ""
-                lines.append(f"  {idx}. {r['title']}{note}")
-            if failed:
-                lines.append("没叼到的几首：")
-                for r in failed:
-                    lines.append(f"  · {r['title']} {r['note'] or '（未知原因）'}")
-            lines.append("本喵开心得原地咕噜咕噜~ (=^･ω･^=)")
-            await event.send(MessageChain([Plain("\n".join(lines))]))
+            # 成功时不再补发汇总，避免歌曲文件和语音后面又留下新的文字消息
+            for r in results:
+                if not r["ok"]:
+                    logger.warning(
+                        "Netease Music plugin: point song failed: "
+                        f"{r['title']} {r['note']}"
+                    )
         else:
             lines = ["呜喵…这次一件战利品都没叼回来…"]
             for idx, r in enumerate(results, 1):
@@ -2313,6 +3833,8 @@ class Main(star.Star):
             if not download_ok:
                 return _result(display, "（搬运失败了喵 T_T）", False)
 
+            temp_original, ext = await self._decrypt_ncm_if_needed(temp_original, ext)
+
             voice_note = ""
             if not self._ffmpeg_path:
                 voice_note = "（没找到 ffmpeg，只叼得动文件喵）"
@@ -2339,8 +3861,34 @@ class Main(star.Star):
                         "Netease Music plugin: ffmpeg convert failed: "
                         f"{err_text}"
                     )
-                    temp_wav = None
-                    voice_note = "（语音没磨好，只有文件喵）"
+                    # 精简版 ffmpeg 可能没编入 loudnorm，去掉滤镜再转一次。
+                    retry_cmd = [
+                        self._ffmpeg_path,
+                        "-i", temp_original,
+                        "-vn",
+                        "-ac", "1",
+                        "-ar", "24000",
+                        "-acodec", "pcm_s16le",
+                        "-sample_fmt", "s16",
+                        "-y", temp_wav
+                    ]
+                    process = await asyncio.create_subprocess_exec(
+                        *retry_cmd, stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE
+                    )
+                    _, stderr = await process.communicate()
+                    if process.returncode == 0 and os.path.exists(temp_wav) and os.path.getsize(temp_wav) > 0:
+                        logger.info(
+                            "Netease Music plugin: voice converted without loudnorm"
+                        )
+                    else:
+                        err_text = stderr.decode("utf-8", errors="ignore").strip()[-500:]
+                        logger.error(
+                            "Netease Music plugin: ffmpeg convert retry failed: "
+                            f"{err_text}"
+                        )
+                        temp_wav = None
+                        voice_note = "（语音没磨好，只有文件喵）"
 
             info_msg_id = await self._send_song_with_cover(
                 event, num, title, artists, album, dur_str, cover_url,

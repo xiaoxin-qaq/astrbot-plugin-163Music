@@ -1,3 +1,7 @@
 # AstrBot will automatically pip install these packages on plugin installation.
-# imageio-ffmpeg provides ffmpeg binary, so no system ffmpeg installation is required.
-imageio-ffmpeg>=0.4.9
+# pycryptodome: 内置网易云 WEAPI / EAPI 加解密与 NCM 解密
+# qrcode: 内置登录时本地生成二维码
+# mutagen: 给精简 ffmpeg 补齐 MP3 / FLAC / M4A 封面
+pycryptodome>=3.20.0
+qrcode>=7.4.2
+mutagen>=1.47.0

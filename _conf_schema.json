@@ -1,9 +1,15 @@
 {
   "api_url": {
     "type": "string",
-    "label": "网易云 API 地址",
-    "description": "自行部署的 NeteaseCloudMusicApi",
-    "default": ""
+    "label": "网易云 API 地址（备用）",
+    "description": "仅当“使用内置直连”关闭时使用，自行部署的 NeteaseCloudMusicApi。",
+    "default": "http://127.0.0.1:3000"
+  },
+  "use_internal": {
+    "type": "bool",
+    "label": "使用内置直连",
+    "description": "开启后使用插件内置的网易云协议直连（WEAPI / EAPI），无需部署 API 服务；关闭后改用上面的 API 地址。",
+    "default": true
   },
   "quality": {
     "type": "string",
