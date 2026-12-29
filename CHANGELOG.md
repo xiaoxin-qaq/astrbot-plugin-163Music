@@ -3,6 +3,16 @@
 > 本项目采用 **MIT + No Capture License (MITNC-1.1)**，详见根目录 [LICENSE](LICENSE)。
 > 该许可属于 source-available 许可，并非 OSI 认证的开源许可证。
 
+## [2.1.0]
+
+### 修复
+- 修复 QQ 音乐模式无法使用的问题：播放地址改用 Rain120/qq-music-api 的
+  `vkey.GetVkeyServer/CgiGetVkey` 协议（静态签名 + `sip` 域名拼接），
+  免费歌曲可匿名播放，登录后带 `uin` / Cookie 获取会员歌曲
+- 搜索增加 Rain120/qq-music-api 的旧版 `client_search_cp` 接口作为兜底，
+  与移动端 / 轻量接口一起按顺序回退
+- QQ 音乐仍为纯本地直连，不需要填写任何 API 地址或 Cookie；登录凭证由扫码自动保存
+
 ## [2.0.0]
 
 ### 新增

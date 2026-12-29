@@ -52,6 +52,12 @@ QQ_FILE_TYPES = {
 QQ_ALBUM_COVER = "https://y.gtimg.cn/music/photo_new/T002R300x300M000{mid}.jpg"
 HIGH_QUALITY_CT = [5, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 20, 21, 22, 24, 25, 28, 29, 30]
 
+# Rain120/qq-music-api 使用的静态签名与 vkey 参数
+STATIC_SIGN = "zzannc1o6o9b4i971602f3554385022046ab796512b7012"
+DEFAULT_GUID = "1429839143"
+LEGACY_SEARCH_URL = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp"
+MUSICU_URL_RAIN = "https://u.y.qq.com/cgi-bin/musicu.fcg"
+
 PT_AID = "716027609"
 PT_DAID = "383"
 PT_3RD_AID = "100497308"
@@ -379,6 +385,53 @@ class QQMusicDirectAPI:
             platform="android",
         )
 
+    async def _search_legacy(self, keyword: str, search_type: int, num: int, page: int) -> Dict[str, Any]:
+        """Rain120/qq-music-api 的旧版搜索接口，兼容性最好。"""
+        params = {
+            "w": keyword,
+            "format": "json",
+            "p": page,
+            "n": num,
+            "aggr": 1,
+            "cr": 1,
+            "new_json": 1,
+            "platform": "yqq.json",
+            "t": 0,
+            "remoteplace": "txt.yqq.song",
+            "ct": 24,
+            "qqmusic_ver": 1298,
+        }
+        headers = {
+            "User-Agent": WEB_UA,
+            "Referer": "https://y.qq.com/",
+        }
+        async with self.session.get(
+            LEGACY_SEARCH_URL, params=params, headers=headers, timeout=self._timeout
+        ) as r:
+            text = await r.text()
+            status = r.status
+        if status != 200:
+            raise QQMusicError(f"QQ 音乐旧版搜索失败: HTTP {status}")
+        data = json.loads(text)
+        return data
+
+    @staticmethod
+    def _pick_legacy_search_items(data: Dict[str, Any], search_type: int) -> List[Dict[str, Any]]:
+        if not isinstance(data, dict):
+            return []
+        payload = data.get("data") or {}
+        if search_type == 1:
+            return (
+                ((payload.get("singer") or {}).get("list"))
+                or payload.get("singer_list")
+                or []
+            )
+        return (
+            ((payload.get("song") or {}).get("list"))
+            or payload.get("song_list")
+            or []
+        )
+
     async def _search_desktop(self, keyword: str, search_type: int, num: int, page: int) -> Dict[str, Any]:
         return await self._post_cgi(
             "music.search.SearchCgiService",
@@ -419,9 +472,9 @@ class QQMusicDirectAPI:
     async def _search(self, keyword: str, search_type: int, num: int) -> List[Dict[str, Any]]:
         num = max(1, min(int(num or 10), 100))
         strategies = (
-            [self._search_mobile, self._search_lite, self._search_desktop]
+            [self._search_mobile, self._search_lite, self._search_legacy, self._search_desktop]
             if self.is_logged_in()
-            else [self._search_lite, self._search_mobile, self._search_desktop]
+            else [self._search_legacy, self._search_lite, self._search_mobile, self._search_desktop]
         )
         last_error: Optional[Exception] = None
         for fn in strategies:
@@ -430,7 +483,10 @@ class QQMusicDirectAPI:
             except Exception as e:
                 last_error = e
                 continue
-            items = self._pick_search_items(data, search_type)
+            if fn is self._search_legacy:
+                items = self._pick_legacy_search_items(data, search_type)
+            else:
+                items = self._pick_search_items(data, search_type)
             if items:
                 return items[:num]
         if last_error:
@@ -481,10 +537,14 @@ class QQMusicDirectAPI:
         if not isinstance(item, dict):
             return None
         item = item.get("songInfo") or item.get("song_info") or item
-        mid = _first(item.get("mid"), item.get("songmid"), item.get("songMid"))
+        mid = _first(
+            item.get("mid"), item.get("songmid"), item.get("songMid"), item.get("song_mid")
+        )
         if not mid:
             return None
-        name = _first(item.get("name"), item.get("title"), item.get("songname")) or "未知歌曲"
+        name = _first(
+            item.get("name"), item.get("title"), item.get("songname"), item.get("song_name")
+        ) or "未知歌曲"
         singers = item.get("singer") or item.get("singers") or item.get("ar") or []
         if isinstance(singers, dict):
             singers = [singers]
@@ -557,62 +617,101 @@ class QQMusicDirectAPI:
 
     async def get_audio_url(self, mid: str, media_mid: str = "",
                             quality: str = "standard") -> Dict[str, Any]:
+        """获取播放地址。
+
+        按 Rain120/qq-music-api 的协议调用 vkey.GetVkeyServer/CgiGetVkey：
+        GET u.y.qq.com/cgi-bin/musicu.fcg?format=json&sign=...&data=...
+        返回的 purl 需要拼上响应里的 sip 域名；匿名只能拿到免费歌曲，
+        登录后带上 uin / cookie 才能拿到会员歌曲。
+        """
         mid = str(mid)
         media_mid = str(media_mid or mid)
-        ladder = [(q, *QQ_FILE_TYPES[q]) for q in QQ_QUALITY_LADDER]
-        filenames = [f"{code}{media_mid}{ext}" for _, code, ext in ladder]
-        data = await self._post_cgi(
-            "music.vkey.GetVkey",
-            "UrlGetVkey",
-            {
-                "filename": filenames,
-                "guid": self.device["open_udid"],
-                "songmid": [mid] * len(ladder),
-                "songtype": [0] * len(ladder),
-            },
-            bypass=True,
-        )
-        infos: List[Any] = []
-        if isinstance(data, list):
-            infos = data
-        elif isinstance(data, dict):
-            infos = data.get("midurlinfo") or data.get("data") or []
-        urls: List[Dict[str, Any]] = []
-        unavailable: List[Dict[str, Any]] = []
-        for index, (quality_name, _, _) in enumerate(ladder):
-            info = infos[index] if index < len(infos) and isinstance(infos[index], dict) else {}
+        uin = str(self.credential.get("musicid") or "0")
+        login_flag = 1 if self.is_logged_in() else 0
+        guid = self.device.get("open_udid") or DEFAULT_GUID
+        # 按从高到低尝试，免费账号会自动跳过无权限音质
+        quality_order = ["lossless", "high", "standard"]
+        if quality in quality_order:
+            quality_order = quality_order[quality_order.index(quality):] + [
+                q for q in quality_order if quality_order.index(q) < quality_order.index(quality)
+            ]
+        for q in quality_order:
+            code, ext = QQ_FILE_TYPES.get(q, ("M500", ".mp3"))
+            filename = f"{code}{media_mid}{ext}"
+            payload = {
+                "req_0": {
+                    "module": "vkey.GetVkeyServer",
+                    "method": "CgiGetVkey",
+                    "param": {
+                        "filename": [filename],
+                        "guid": guid,
+                        "songmid": [mid],
+                        "songtype": [0],
+                        "uin": uin,
+                        "loginflag": 1,
+                        "platform": "20",
+                    },
+                },
+                "loginUin": uin,
+                "comm": {"uin": uin, "format": "json", "ct": 24, "cv": 0},
+            }
+            params = {
+                "format": "json",
+                "sign": STATIC_SIGN,
+                "data": json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            }
+            headers = {
+                "User-Agent": WEB_UA,
+                "Referer": "https://y.qq.com/portal/player.html",
+            }
+            if self.is_logged_in():
+                headers["Cookie"] = (
+                    f"uin={uin}; qqmusic_uin={uin}; "
+                    f"qm_keyst={self.credential.get('musickey', '')}; "
+                    f"qqmusic_key={self.credential.get('musickey', '')}"
+                )
+            async with self.session.get(
+                MUSICU_URL_RAIN, params=params, headers=headers, timeout=self._timeout
+            ) as r:
+                text = await r.text()
+                status = r.status
+            if status != 200:
+                continue
+            try:
+                data = json.loads(text)
+            except Exception:
+                continue
+            if not isinstance(data, dict) or data.get("code") not in (0, None):
+                continue
+            raw = data.get("req_0") or {}
+            if not isinstance(raw, dict) or raw.get("code") not in (0, None):
+                continue
+            result = raw.get("data") or {}
+            infos = result.get("midurlinfo") or []
+            info = infos[0] if infos and isinstance(infos[0], dict) else {}
             purl = str(info.get("purl") or "")
             if purl:
-                if purl.startswith("http://"):
-                    url = "https://" + purl[len("http://"):]
-                elif purl.startswith("https://"):
-                    url = purl
-                else:
-                    url = DEFAULT_CDN + purl.lstrip("/")
-                urls.append({
-                    "quality": quality_name,
-                    "filename": filenames[index],
+                sip_list = result.get("sip") or []
+                domain = next(
+                    (d for d in sip_list if isinstance(d, str) and not d.startswith("http://ws")),
+                    sip_list[0] if sip_list else "",
+                )
+                url = purl if purl.startswith("http") else f"{domain}{purl}"
+                if url.startswith("http://"):
+                    url = "https://" + url[len("http://"):]
+                return {
                     "url": url,
-                    "purl": purl,
-                    "vkey": info.get("vkey") or "",
-                })
-            else:
-                unavailable.append({
-                    "quality": quality_name,
-                    "filename": filenames[index],
-                    "code": info.get("result") or 0,
-                    "tips": info.get("tips") or "",
-                })
-        if not urls:
-            code = unavailable[0]["code"] if unavailable else 0
-            return {"url": "", "code": code, "unavailable": unavailable}
-        chosen = urls[0]
+                    "filename": filename,
+                    "level": q,
+                    "code": 0,
+                    "unavailable": [],
+                }
+            # 记录失败原因，继续尝试低音质
+            last_code = info.get("result") or 0
         return {
-            "url": chosen["url"],
-            "filename": chosen["filename"],
-            "level": chosen["quality"],
-            "code": 0,
-            "unavailable": unavailable,
+            "url": "",
+            "code": last_code if 'last_code' in locals() else 0,
+            "unavailable": [{"quality": quality, "code": last_code if 'last_code' in locals() else 0}],
         }
 
     async def get_lyrics(self, mid: str) -> Dict[str, str]:
