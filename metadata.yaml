@@ -5,3 +5,12 @@ author: "xiaoxin"
 repo: "https://github.com/xiaoxin-qaq/astrbot-plugin-163Music"
 version: "2.1.0"
 config: true
+support_platforms:
+  - telegram
+  - discord
+  - aiocqhttp
+  - qq_official_webhook
+  - qq_official
+  - wecom_ai_bot
+astrbot_version: ">=4.16,<5"
+category: utility
