@@ -5,3 +5,7 @@ author: "xiaoxin"
 repo: "https://github.com/xiaoxin-qaq/astrbot-plugin-163Music"
 version: "2.0.0"
 config: true
+support_platforms:
+  - telegram
+  - discord
+astrbot_version: ">=4.16,<5"
