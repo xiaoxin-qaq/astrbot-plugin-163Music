@@ -75,7 +75,7 @@ AMLL_TTML_MIRRORS = (
 )
 # 点歌会话 1 分 50 秒无新操作时收尾，赶在 QQ 2 分钟撤回窗口内
 POINT_SONG_IDLE_SECONDS = 110
-POINT_SONG_STAGES = ("type", "artist", "song")
+POINT_SONG_STAGES = ("platform", "type", "artist", "song")
 
 # 下载会话 100 秒没有新的点歌/下载操作时自动收尾
 DOWNLOAD_IDLE_SECONDS = 100
@@ -94,6 +94,38 @@ QUALITY_NAMES = {
     "higher": "较高",
     "standard": "标准",
 }
+
+# ---------- QQ 音乐（企鹅音乐） ----------
+PLATFORM_NAMES = {
+    "netease": "网易云",
+    "qq": "企鹅音乐",
+}
+# QQ 音乐音质从高到低
+QQ_QUALITY_LADDER = ["master", "hires", "lossless", "high", "standard"]
+QQ_QUALITY_NAMES = {
+    "master": "臻品母带",
+    "hires": "Hi-Res",
+    "lossless": "无损",
+    "high": "320k",
+    "standard": "128k",
+}
+# QQ 音乐专辑封面地址
+QQ_ALBUM_COVER = "https://y.gtimg.cn/music/photo_new/T002R300x300M000{mid}.jpg"
+
+
+def _qq_unavailable_hint(info: Dict[str, Any]) -> str:
+    """把 QQ 音乐接口的失败信息翻译成能看懂的提示。"""
+    code = (info or {}).get("code")
+    if code in (1000, 104400, 104401):
+        return "QQ 音乐登录凭证过期，请在配置里更新 qq_cookie"
+    if code == 104003:
+        return "歌曲当前不可播放（版权 / VIP / 地区限制）"
+    if code == 2001:
+        return "QQ 音乐触发风控，需要登录或稍后再试"
+    if code:
+        return f"QQ 音乐接口返回 code={code}"
+    return "QQ 音乐没有返回播放链接（可能是版权 / VIP 限制）"
+
 
 # fee：0 免费 / 1 VIP / 4 购买专辑 / 8 低音质免费
 _FEE_HINTS = {
@@ -1079,6 +1111,260 @@ def _clean_cookie(cookie: str) -> str:
     return "; ".join(part.strip() for part in cookie.split(";") if part.strip())
 
 
+class QQMusicAPI:
+    """QQ 音乐（企鹅音乐）API 客户端。
+
+    对接 xiaoxin-qaq/QQmusicapi 的 REST 接口，统一响应格式为
+    {"ok": true, "data": ...} / {"ok": false, "error": {...}}。
+    """
+
+    def __init__(self, api_url: str, session: aiohttp.ClientSession,
+                 cookie_getter=None):
+        base_url = (api_url or "http://127.0.0.1:3001").rstrip("/")
+        if base_url.endswith("/api/v1"):
+            base_url = base_url[: -len("/api/v1")]
+        self.base_url = base_url
+        self.session = session
+        self._cookie_getter = cookie_getter or (lambda: "")
+        self._timeout = aiohttp.ClientTimeout(total=25)
+
+    def _headers(self) -> Dict[str, str]:
+        headers = {"Accept": "application/json"}
+        cookie = str(self._cookie_getter() or "").strip()
+        if cookie:
+            headers["X-QMusic-Cookie"] = cookie
+        return headers
+
+    async def _get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Any:
+        url = f"{self.base_url}{path}"
+        async with self.session.get(
+            url, params=params, headers=self._headers(), timeout=self._timeout
+        ) as r:
+            text = await r.text()
+            status = r.status
+        try:
+            payload = json.loads(text)
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"QQMusic API HTTP {status}: invalid response")
+        if payload.get("ok") is False or status >= 400:
+            err = payload.get("error") or {}
+            code = err.get("code")
+            message = err.get("message") or err.get("kind") or "unknown error"
+            raise RuntimeError(f"QQMusic API error {code}: {message}")
+        return payload.get("data")
+
+    @staticmethod
+    def _first(*values: Any) -> Any:
+        for value in values:
+            if value not in (None, ""):
+                return value
+        return ""
+
+    @classmethod
+    def _normalize_song(cls, item: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(item, dict):
+            return None
+        # 歌手歌曲列表里歌曲信息包在 songInfo 里
+        item = item.get("songInfo") or item.get("song_info") or item
+        mid = cls._first(
+            item.get("mid"), item.get("songmid"), item.get("songMid"), item.get("id")
+        )
+        if not mid:
+            return None
+        name = cls._first(
+            item.get("name"), item.get("title"), item.get("songname")
+        ) or "未知歌曲"
+        singers = item.get("singer") or item.get("singers") or item.get("ar") or []
+        if isinstance(singers, dict):
+            singers = [singers]
+        artists: List[Dict[str, str]] = []
+        for singer in singers:
+            if isinstance(singer, dict):
+                singer_name = singer.get("name") or singer.get("title") or ""
+            else:
+                singer_name = str(singer)
+            if singer_name:
+                artists.append({"name": singer_name})
+        album_obj = item.get("album") or item.get("al") or {}
+        if isinstance(album_obj, dict):
+            album_name = album_obj.get("name") or album_obj.get("title") or "未知专辑"
+            album_mid = album_obj.get("mid") or album_obj.get("id") or ""
+            cover_url = album_obj.get("picUrl") or album_obj.get("cover") or ""
+        else:
+            album_name, album_mid, cover_url = "未知专辑", "", ""
+        if not cover_url and album_mid:
+            cover_url = QQ_ALBUM_COVER.format(mid=album_mid)
+        interval = cls._first(
+            item.get("interval"), item.get("duration"), item.get("dt")
+        )
+        try:
+            interval = int(interval or 0)
+        except (TypeError, ValueError):
+            interval = 0
+        # QQ 音乐的 interval 是秒，网易云的 dt 是毫秒
+        duration_ms = interval if interval >= 100000 else interval * 1000
+        file_obj = item.get("file") or {}
+        media_mid = ""
+        if isinstance(file_obj, dict):
+            media_mid = file_obj.get("media_mid") or file_obj.get("mediaMid") or ""
+        media_mid = (
+            media_mid
+            or item.get("media_mid")
+            or item.get("mediaMid")
+            or mid
+        )
+        return {
+            "id": str(mid),
+            "mid": str(mid),
+            "media_mid": str(media_mid),
+            "name": name,
+            "ar": artists,
+            "al": {"name": album_name, "mid": album_mid, "picUrl": cover_url},
+            "dt": duration_ms,
+            "platform": "qq",
+        }
+
+    async def search_songs(self, keyword: str, limit: int) -> List[Dict[str, Any]]:
+        num = max(1, min(int(limit or 10), 100))
+        data = await self._get(
+            "/api/v1/search",
+            {"keyword": keyword, "type": "song", "page": 1, "num": num},
+        )
+        items = (data or {}).get("items") or []
+        songs = [s for s in (self._normalize_song(it) for it in items) if s]
+        return songs[:limit]
+
+    async def search_artists(self, keyword: str, limit: int) -> List[Dict[str, Any]]:
+        num = max(1, min(int(limit or 10), 100))
+        data = await self._get(
+            "/api/v1/search",
+            {"keyword": keyword, "type": "singer", "page": 1, "num": num},
+        )
+        items = (data or {}).get("items") or []
+        artists: List[Dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            mid = self._first(
+                item.get("mid"),
+                item.get("singermid"),
+                item.get("singer_mid"),
+                item.get("id"),
+            )
+            if not mid:
+                continue
+            name = self._first(
+                item.get("name"), item.get("title"), item.get("singername")
+            ) or "未知歌手"
+            alias = item.get("alias") or item.get("othername") or []
+            if isinstance(alias, str):
+                alias = [alias]
+            music_size = self._first(
+                item.get("musicSize"),
+                item.get("songNum"),
+                item.get("song_count"),
+                item.get("songnum"),
+                0,
+            )
+            artists.append({
+                "id": str(mid),
+                "mid": str(mid),
+                "name": name,
+                "alias": alias,
+                "musicSize": music_size,
+            })
+        return artists[:limit]
+
+    async def get_artist_top_songs(self, artist_mid: str, limit: int) -> List[Dict[str, Any]]:
+        num = max(1, min(int(limit or 10), 100))
+        data = await self._get(
+            f"/api/v1/singer/{urllib.parse.quote(str(artist_mid))}/songs",
+            {"page": 1, "num": num},
+        )
+        raw: List[Any] = []
+        if isinstance(data, list):
+            raw = data
+        elif isinstance(data, dict):
+            for key in ("songList", "songs", "items", "list", "songlist"):
+                value = data.get(key)
+                if isinstance(value, list):
+                    raw = value
+                    break
+            if not raw and isinstance(data.get("data"), list):
+                raw = data["data"]
+        songs = [s for s in (self._normalize_song(it) for it in raw) if s]
+        return songs[:limit]
+
+    async def get_song_details(self, mid: str) -> Optional[Dict[str, Any]]:
+        data = await self._get("/api/v1/song/detail", {"mid": str(mid)})
+        if isinstance(data, list):
+            data = data[0] if data else {}
+        if not isinstance(data, dict):
+            return None
+        info = (
+            data.get("track_info")
+            or data.get("trackInfo")
+            or data.get("song")
+            or data.get("data")
+            or data
+        )
+        return self._normalize_song(info)
+
+    async def get_audio_url(self, mid: str, media_mid: str = "",
+                            quality: str = "lossless") -> Dict[str, Any]:
+        quality = str(quality or "lossless").lower()
+        if quality not in QQ_QUALITY_LADDER:
+            quality = "lossless"
+        data = await self._get(
+            "/api/v1/song/url",
+            {
+                "mid": str(mid),
+                "mediaMid": str(media_mid or mid),
+                "quality": quality,
+                "fullLadder": "1",
+            },
+        )
+        data = data or {}
+        urls = data.get("urls") or []
+        unavailable = data.get("unavailable") or []
+        if not urls:
+            code = 0
+            if unavailable and isinstance(unavailable[0], dict):
+                code = unavailable[0].get("code") or 0
+            return {"url": "", "code": code, "unavailable": unavailable}
+        rank = {q: i for i, q in enumerate(QQ_QUALITY_LADDER)}
+        max_index = rank.get(quality, rank["lossless"])
+        allowed = [
+            u for u in urls
+            if isinstance(u, dict)
+            and rank.get(str(u.get("quality", "")).lower(), 99) >= max_index
+        ]
+        chosen = allowed[0] if allowed else (urls[0] if isinstance(urls[0], dict) else {})
+        chosen_quality = str(chosen.get("quality") or quality).lower()
+        return {
+            "url": chosen.get("url") or "",
+            "filename": chosen.get("filename") or "",
+            "level": chosen_quality,
+            "code": 0,
+            "unavailable": unavailable,
+        }
+
+    async def get_lyrics(self, mid: str) -> Dict[str, str]:
+        data = await self._get(
+            "/api/v1/lyric", {"mid": str(mid), "qrc": "1", "trans": "1"}
+        )
+        data = data or {}
+        lyric = data.get("lyric") or data.get("lrc") or ""
+        trans = data.get("trans") or data.get("translation") or ""
+        if isinstance(lyric, dict):
+            lyric = lyric.get("lyric") or ""
+        if isinstance(trans, dict):
+            trans = trans.get("lyric") or ""
+        return {"lyric": str(lyric or ""), "trans": str(trans or "")}
+
+
 class NeteaseMusicAPI:
     def __init__(self, api_url: str, session: aiohttp.ClientSession):
         self.base_url = api_url.rstrip("/")
@@ -1224,7 +1510,8 @@ class NeteaseMusicAPI:
                 return await r.read()
         return None
 
-    async def download_audio(self, url: str, save_path: str) -> bool:
+    async def download_audio(self, url: str, save_path: str,
+                             referer: str = "https://music.163.com/") -> bool:
         """下载音频，失败时重试；避免大文件被全局 60 秒超时误杀。"""
         headers = {
             "User-Agent": (
@@ -1232,7 +1519,7 @@ class NeteaseMusicAPI:
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
                 "Chrome/124.0.0.0 Safari/537.36"
             ),
-            "Referer": "https://music.163.com/",
+            "Referer": referer,
             "Accept": "*/*",
         }
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=300)
@@ -1711,9 +1998,14 @@ class Main(star.Star):
         self.config.setdefault("page_size", 10)
         self.config.setdefault("max_fetch_songs", 1000)
         self.config.setdefault("cookie", "")
+        self.config.setdefault("qq_api_url", "http://127.0.0.1:3001")
+        self.config.setdefault("qq_quality", "lossless")
+        self.config.setdefault("qq_cookie", "")
         # AstrBot 会把配置项的 schema 默认值写进配置，空字符串时回退到默认地址
         api_url = str(self.config.get("api_url") or "").strip()
         self.config["api_url"] = api_url or "http://127.0.0.1:3000"
+        qq_api_url = str(self.config.get("qq_api_url") or "").strip()
+        self.config["qq_api_url"] = qq_api_url or "http://127.0.0.1:3001"
         raw_use_internal = self.config.get("use_internal", True)
         if isinstance(raw_use_internal, str):
             use_internal = raw_use_internal.strip().lower() not in (
@@ -1739,6 +2031,11 @@ class Main(star.Star):
         else:
             self.api = NeteaseMusicAPI(self.config["api_url"], self.http_session)
         self.qqmusic = QQMusicLyricsClient(self.http_session)
+        self.qq_api = QQMusicAPI(
+            self.config["qq_api_url"],
+            self.http_session,
+            lambda: self.config.get("qq_cookie", ""),
+        )
 
         # 按 AstrBot 规范统一使用插件数据目录，避免系统临时目录被系统清理后
         # 路径失效（Windows 下会抛 WinError 3），也方便随插件一起备份/删除
@@ -1788,6 +2085,11 @@ class Main(star.Star):
     def _max_fetch(self) -> int:
         """下载歌单时最大抓取的歌曲数量（上限 1000）。"""
         return self._cfg_int("max_fetch_songs", 1000, upper=1000)
+
+    def _qq_quality(self) -> str:
+        """QQ 音乐优先音质。"""
+        quality = str(self.config.get("qq_quality", "lossless") or "lossless").strip().lower()
+        return quality if quality in QQ_QUALITY_LADDER else "lossless"
 
     def _ensure_temp_dir(self) -> str:
         """确保临时目录存在后再使用（目录可能被系统或用户清理）。"""
@@ -2208,16 +2510,28 @@ class Main(star.Star):
                 )
         if getattr(self.api, "is_direct", False):
             logger.info("Netease Music plugin: using built-in NetEase direct API.")
-            return
+        else:
+            try:
+                timeout = aiohttp.ClientTimeout(total=10)
+                async with self.http_session.get(self.api.base_url, timeout=timeout) as r:
+                    await r.read()
+                logger.info(f"Netease Music plugin: API reachable at {self.api.base_url}")
+            except Exception as e:
+                logger.error(
+                    "Netease Music plugin: API not reachable at "
+                    f"{self.api.base_url}: {type(e).__name__}: {e!s}"
+                )
         try:
             timeout = aiohttp.ClientTimeout(total=10)
-            async with self.http_session.get(self.api.base_url, timeout=timeout) as r:
+            async with self.http_session.get(
+                f"{self.qq_api.base_url}/healthz", timeout=timeout
+            ) as r:
                 await r.read()
-            logger.info(f"Netease Music plugin: API reachable at {self.api.base_url}")
+            logger.info(f"Netease Music plugin: QQ API reachable at {self.qq_api.base_url}")
         except Exception as e:
-            logger.error(
-                "Netease Music plugin: API not reachable at "
-                f"{self.api.base_url}: {type(e).__name__}: {e!s}"
+            logger.warning(
+                "Netease Music plugin: QQ API not reachable at "
+                f"{self.qq_api.base_url}: {type(e).__name__}: {e!s}"
             )
 
     async def terminate(self):
@@ -2479,13 +2793,16 @@ class Main(star.Star):
     async def help_handler(self, event: AstrMessageEvent):
         self._disable_llm(event)
         help_text = (
-            "喵~ 主人欢迎回来！这里是您的专属点歌猫娘 (=^･ω･^=)\n"
+            "喵~ 主人欢迎回来！这里是猫猫播放器 (=^･ω･^=)\n"
             "================================\n"
             "\n"
             "【点歌】\n"
             "  /点歌 <关键词>\n"
             "  /163music <关键词>\n"
+            "  /QQmusic <关键词>   直接用企鹅音乐（QQ音乐）找歌\n"
+            "  /点歌 后会先选平台：1 网易云 / 2 企鹅音乐\n"
             "  例：/点歌 Lemon\n"
+            "  例：/QQmusic 晴天\n"
             "  说个歌名或歌手名，本喵竖起耳朵就去叼喵~\n"
             "\n"
             "【歌单下载】\n"
@@ -2533,6 +2850,14 @@ class Main(star.Star):
     async def diange_handler(self, event: AstrMessageEvent, keyword: str = ""):
         await self._handle_music_request(event, keyword)
 
+    @filter.command("QQmusic")
+    async def qqmusic_handler(self, event: AstrMessageEvent, keyword: str = ""):
+        await self._handle_qq_music_request(event, keyword)
+
+    @filter.command("qqmusic")
+    async def qqmusic_lower_handler(self, event: AstrMessageEvent, keyword: str = ""):
+        await self._handle_qq_music_request(event, keyword)
+
     async def _handle_music_request(self, event: AstrMessageEvent, keyword: str = ""):
         self._disable_llm(event)
         logger.info(f"Netease Music plugin: music request, keyword={keyword!r}")
@@ -2542,10 +2867,24 @@ class Main(star.Star):
                 "本喵歪着头等主人开口呢，比如：\n"
                 "  /点歌 Lemon\n"
                 "  /163music Lemon\n"
+                "  /QQmusic Lemon\n"
+                "选好歌后还能选平台：1 网易云 / 2 企鹅音乐\n"
                 "只要说出口，立刻叼回来给主人喵！ (=ΦωΦ=)"
             )]))
             return
-        await self.ask_search_type(event, keyword.strip())
+        await self.ask_platform(event, keyword.strip())
+
+    async def _handle_qq_music_request(self, event: AstrMessageEvent, keyword: str = ""):
+        self._disable_llm(event)
+        logger.info(f"Netease Music plugin: QQmusic request, keyword={keyword!r}")
+        if not keyword.strip():
+            await event.send(MessageChain([Plain(
+                "喵呜~ 主人想听企鹅音乐（QQ音乐）的什么歌呀？\n"
+                "比如：/QQmusic 晴天\n"
+                "也可以 /点歌 <关键词> 后选择 2 企鹅音乐喵~"
+            )]))
+            return
+        await self.ask_search_type(event, keyword.strip(), "qq")
 
     @filter.command("163下载")
     async def download_handler(self, event: AstrMessageEvent, playlist_id: str = ""):
@@ -2767,6 +3106,19 @@ class Main(star.Star):
 
         stage = us.get("stage", "song")
 
+        if stage == "platform":
+            num = nums[0]
+            if num not in (1, 2):
+                return
+            event.stop_event()
+            self._stop_song_timer(session_id)
+            self.waiting_users.pop(session_id, None)
+            platform = "netease" if num == 1 else "qq"
+            await self.ask_search_type(event, us.get("keyword", ""), platform)
+            await self._recall_and_forget(event, us.get("msg_id"))
+            await self._recall_user_message(event)
+            return
+
         if stage == "type":
             num = nums[0]
             if num not in (1, 2):
@@ -2774,10 +3126,11 @@ class Main(star.Star):
             event.stop_event()
             self._stop_song_timer(session_id)
             self.waiting_users.pop(session_id, None)
+            platform = us.get("platform", "netease")
             if num == 1:
-                await self.search_songs_and_show(event, us["keyword"])
+                await self.search_songs_and_show(event, us["keyword"], platform)
             else:
-                await self.search_artists_and_show(event, us["keyword"])
+                await self.search_artists_and_show(event, us["keyword"], platform)
             # 新列表出来之后再撤回旧提示与用户指令，避免出现空窗
             await self._recall_and_forget(event, us.get("msg_id"))
             await self._recall_user_message(event)
@@ -2791,7 +3144,9 @@ class Main(star.Star):
             event.stop_event()
             self._stop_song_timer(session_id)
             self.waiting_users.pop(session_id, None)
-            await self.show_artist_top_songs(event, artists[num - 1])
+            await self.show_artist_top_songs(
+                event, artists[num - 1], us.get("platform", "netease")
+            )
             await self._recall_and_forget(event, us.get("msg_id"))
             await self._recall_user_message(event)
             return
@@ -2909,12 +3264,36 @@ class Main(star.Star):
             return
         self._disable_llm(event)
 
-    async def ask_search_type(self, event: AstrMessageEvent, keyword: str):
+    async def ask_platform(self, event: AstrMessageEvent, keyword: str):
+        """点歌第一步：选择音乐平台（1 网易云 / 2 企鹅音乐）。"""
+        session_id = event.get_session_id()
+        self._stop_song_timer(session_id)
+        text = (
+            f"喵~ 主人想听「{keyword}」呀！\n"
+            "要听哪家的歌呢？回复数字告诉喵：\n"
+            "  1. 网易云音乐\n"
+            "  2. 企鹅音乐（QQ音乐）"
+        )
+        msg_id = await self._send_track(event, MessageChain([Plain(text)]))
+        self.waiting_users[session_id] = {
+            "stage": "platform",
+            "keyword": keyword,
+            "expire": time.time() + POINT_SONG_IDLE_SECONDS,
+            "msg_id": msg_id,
+            "_event": event,
+        }
+        self._start_song_timer(session_id)
+
+    async def ask_search_type(self, event: AstrMessageEvent, keyword: str,
+                              platform: str = "netease"):
         session_id = event.get_session_id()
         # 先停掉可能残留的旧看门狗，避免它误伤新会话
         self._stop_song_timer(session_id)
+        platform = platform if platform in PLATFORM_NAMES else "netease"
+        platform_name = PLATFORM_NAMES[platform]
         text = (
-            f"喵~ 主人想听「{keyword}」呀！本喵的耳朵唰地竖起来了！\n"
+            f"喵~ 主人想听「{keyword}」（{platform_name}）呀！\n"
+            "本喵的耳朵唰地竖起来了！\n"
             "要怎么去找呢？回复数字告诉喵：\n"
             "  1. 搜歌曲（去唱片堆里刨一刨）\n"
             "  2. 搜歌手（竖起胡须闻一闻）"
@@ -2923,17 +3302,22 @@ class Main(star.Star):
         self.waiting_users[session_id] = {
             "stage": "type",
             "keyword": keyword,
+            "platform": platform,
             "expire": time.time() + POINT_SONG_IDLE_SECONDS,
             "msg_id": msg_id,
             "_event": event,
         }
         self._start_song_timer(session_id)
 
-    async def search_songs_and_show(self, event: AstrMessageEvent, keyword: str):
+    async def search_songs_and_show(self, event: AstrMessageEvent, keyword: str,
+                                    platform: str = "netease"):
         try:
-            songs = await self.api.search_songs(keyword, self._search_limit())
+            if platform == "qq":
+                songs = await self.qq_api.search_songs(keyword, self._search_limit())
+            else:
+                songs = await self.api.search_songs(keyword, self._search_limit())
         except Exception as e:
-            logger.error(f"Netease Music plugin: search songs error: {e!s}")
+            logger.error(f"Netease Music plugin: search songs error ({platform}): {e!s}")
             await event.send(MessageChain([Plain(
                 "呜喵…本喵和音乐服务器的线断掉了…\n"
                 "主人看看 API 服务是不是睡着了？\n"
@@ -2948,13 +3332,17 @@ class Main(star.Star):
             )]))
             return
         header = f"「{keyword}」的歌，本喵都叼回来啦"
-        await self._show_song_list(event, songs, header, page=1)
+        await self._show_song_list(event, songs, header, page=1, platform=platform)
 
-    async def search_artists_and_show(self, event: AstrMessageEvent, keyword: str):
+    async def search_artists_and_show(self, event: AstrMessageEvent, keyword: str,
+                                      platform: str = "netease"):
         try:
-            artists = await self.api.search_artists(keyword, self._search_limit())
+            if platform == "qq":
+                artists = await self.qq_api.search_artists(keyword, self._search_limit())
+            else:
+                artists = await self.api.search_artists(keyword, self._search_limit())
         except Exception as e:
-            logger.error(f"Netease Music plugin: search artists error: {e!s}")
+            logger.error(f"Netease Music plugin: search artists error ({platform}): {e!s}")
             await event.send(MessageChain([Plain(
                 "呜喵…本喵和音乐服务器的线断掉了…\n"
                 "主人看看 API 服务是不是睡着了？\n"
@@ -2981,37 +3369,47 @@ class Main(star.Star):
         self.waiting_users[session_id] = {
             "stage": "artist",
             "artists": artists,
+            "platform": platform,
             "expire": time.time() + POINT_SONG_IDLE_SECONDS,
             "msg_id": msg_id,
             "_event": event,
         }
         self._start_song_timer(session_id)
 
-    async def show_artist_top_songs(self, event: AstrMessageEvent, artist: Dict[str, Any]):
-        artist_id = artist.get("id")
+    async def show_artist_top_songs(self, event: AstrMessageEvent, artist: Dict[str, Any],
+                                    platform: str = "netease"):
+        artist_id = artist.get("mid") or artist.get("id")
         artist_name = artist.get("name", "")
         try:
-            songs = await self.api.get_artist_top_songs(artist_id, self._search_limit())
+            if platform == "qq":
+                songs = await self.qq_api.get_artist_top_songs(
+                    artist_id, self._search_limit()
+                )
+            else:
+                songs = await self.api.get_artist_top_songs(artist_id, self._search_limit())
         except Exception as e:
-            logger.error(f"Netease Music plugin: top songs error: {e!s}")
+            logger.error(f"Netease Music plugin: top songs error ({platform}): {e!s}")
             await event.send(MessageChain([Plain("呜喵…本喵去叼热门歌曲的路上滑了一跤…再试一次好不好嘛~")]))
             return
         if not songs:
             await event.send(MessageChain([Plain(f"呜喵…「{artist_name}」还没把歌唱给本喵听过喵… (=;ω;=)")]))
             return
         header = f"「{artist_name}」的拿手好歌，都排好队啦"
-        await self._show_song_list(event, songs, header, page=1)
+        await self._show_song_list(event, songs, header, page=1, platform=platform)
 
     async def _show_song_list(self, event: AstrMessageEvent, items: List[Dict[str, Any]],
-                              header: str, page: int = 1):
+                              header: str, page: int = 1, platform: str = "netease"):
         session_id = event.get_session_id()
         prev_us = self.waiting_users.get(session_id) or {}
         list_msg_ids = list(prev_us.get("list_msg_ids") or [])
+        platform = platform if platform in PLATFORM_NAMES else "netease"
+        platform_name = PLATFORM_NAMES[platform]
         self.waiting_users[session_id] = {
             "stage": "song",
             "items": items,
-            "title": header,
+            "title": f"【{platform_name}】{header}",
             "page": page,
+            "platform": platform,
             "expire": time.time() + POINT_SONG_IDLE_SECONDS,
             "msg_id": None,
             "list_msg_ids": list_msg_ids,
@@ -3703,7 +4101,9 @@ class Main(star.Star):
                 "主人摸摸头等一等嘛~ (=^･ω･^=)"
             )]))
         for num in nums:
-            result = await self._play_one_song(event, songs, num)
+            result = await self._play_one_song(
+                event, songs, num, us.get("platform", "netease")
+            )
             results.append(result)
             recall_ids.extend(result["recall"])
 
@@ -3754,15 +4154,16 @@ class Main(star.Star):
         return False
 
     async def _play_one_song(self, event: AstrMessageEvent, songs: List[Dict[str, Any]],
-                             num: int) -> Dict[str, Any]:
+                             num: int, platform: str = "netease") -> Dict[str, Any]:
         """下载并发送一首歌；文件发送失败时改发语音并提示。
 
         返回 {"title", "recall", "note", "ok"}：recall 为需要稍后撤回的消息ID，
         note 为附加说明（为空表示文件和语音都发送成功）。
         """
         recall_mids: List[Optional[int]] = []
+        platform = platform if platform in PLATFORM_NAMES else "netease"
         selected = songs[num - 1]
-        song_id = selected.get("id")
+        song_id = selected.get("id") or selected.get("mid")
         title_guess = selected.get("name") or f"第 {num} 首"
 
         def _result(title: str, note: str, ok: bool) -> Dict[str, Any]:
@@ -3774,45 +4175,91 @@ class Main(star.Star):
         temp_original: Optional[str] = None
         temp_wav: Optional[str] = None
         try:
-            song_details = await self.api.get_song_details(
-                song_id, self.config.get("cookie", "")
-            )
-            if not song_details:
-                # 部分 API 部署在未登录时 song/detail 会返回空列表，
-                # 这里退回列表项自带的元数据，保证还能继续取播放链接
-                logger.warning(
-                    "Netease Music plugin: song detail empty, fallback to list item "
-                    f"(id={song_id})"
-                )
-                song_details = selected if isinstance(selected, dict) else {}
+            song_details: Dict[str, Any] = selected if isinstance(selected, dict) else {}
+            audio_info: Dict[str, Any] = {}
+            audio_url = ""
+            audio_level = ""
+            download_referer = "https://music.163.com/"
 
-            quality_chain = await self._quality_chain()
-
-            audio_info = None
-            last_info: Dict[str, Any] = {}
-            for q in quality_chain:
+            if platform == "qq":
                 try:
-                    info = await self.api.get_audio_url(song_id, q, self.config.get("cookie", ""))
+                    detail = await self.qq_api.get_song_details(str(song_id))
+                    if detail:
+                        merged_details = dict(song_details)
+                        for key, value in detail.items():
+                            if value not in (None, "", [], {}):
+                                merged_details[key] = value
+                        song_details = merged_details
                 except Exception as e:
-                    logger.warning(f"Netease Music plugin: get_audio_url({q}) error: {e!s}")
-                    continue
-                last_info = info or {}
-                if info and info.get("url"):
-                    audio_info = info
-                    break
-                if info:
-                    logger.warning(
-                        f"Netease Music plugin: no playable url at {q} "
-                        f"(code={info.get('code')}, fee={info.get('fee')})"
-                    )
-            if not audio_info:
-                hint = _audio_unavailable_hint(last_info)
-                logger.warning(
-                    f"Netease Music plugin: no audio for song {song_id}: {hint} "
-                    f"(last={last_info}, has_cookie={bool(self.config.get('cookie'))})"
+                    logger.warning(f"Netease Music plugin: QQ song detail error: {e!s}")
+                media_mid = (
+                    selected.get("media_mid")
+                    or song_details.get("media_mid")
+                    or str(song_id)
                 )
-                return _result(title_guess, f"（{hint}喵）", False)
-            audio_url = audio_info["url"]
+                try:
+                    audio_info = await self.qq_api.get_audio_url(
+                        str(song_id), media_mid, self._qq_quality()
+                    )
+                except Exception as e:
+                    logger.warning(f"Netease Music plugin: QQ get_audio_url error: {e!s}")
+                    audio_info = {}
+                if not audio_info or not audio_info.get("url"):
+                    hint = _qq_unavailable_hint(audio_info or {})
+                    logger.warning(
+                        f"Netease Music plugin: no QQ audio for song {song_id}: {hint} "
+                        f"(info={audio_info}, has_cookie={bool(self.config.get('qq_cookie'))})"
+                    )
+                    return _result(title_guess, f"（{hint}喵）", False)
+                audio_url = audio_info["url"]
+                qq_level = audio_info.get("level", "")
+                audio_level = QQ_QUALITY_NAMES.get(qq_level, qq_level)
+                download_referer = "https://y.qq.com/"
+            else:
+                song_details = await self.api.get_song_details(
+                    song_id, self.config.get("cookie", "")
+                )
+                if not song_details:
+                    # 部分 API 部署在未登录时 song/detail 会返回空列表，
+                    # 这里退回列表项自带的元数据，保证还能继续取播放链接
+                    logger.warning(
+                        "Netease Music plugin: song detail empty, fallback to list item "
+                        f"(id={song_id})"
+                    )
+                    song_details = selected if isinstance(selected, dict) else {}
+
+                quality_chain = await self._quality_chain()
+
+                audio_info = None
+                last_info: Dict[str, Any] = {}
+                for q in quality_chain:
+                    try:
+                        info = await self.api.get_audio_url(
+                            song_id, q, self.config.get("cookie", "")
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            f"Netease Music plugin: get_audio_url({q}) error: {e!s}"
+                        )
+                        continue
+                    last_info = info or {}
+                    if info and info.get("url"):
+                        audio_info = info
+                        break
+                    if info:
+                        logger.warning(
+                            f"Netease Music plugin: no playable url at {q} "
+                            f"(code={info.get('code')}, fee={info.get('fee')})"
+                        )
+                if not audio_info:
+                    hint = _audio_unavailable_hint(last_info)
+                    logger.warning(
+                        f"Netease Music plugin: no audio for song {song_id}: {hint} "
+                        f"(last={last_info}, has_cookie={bool(self.config.get('cookie'))})"
+                    )
+                    return _result(title_guess, f"（{hint}喵）", False)
+                audio_url = audio_info["url"]
+                audio_level = audio_info.get("level", self.config.get("quality", ""))
 
             title = song_details.get("name") or title_guess
             artists = self._song_artists(song_details) or "未知歌手"
@@ -3823,13 +4270,19 @@ class Main(star.Star):
             display = f"{title} - {artists}".rstrip(" -")
 
             ext = os.path.splitext(urllib.parse.urlparse(audio_url).path)[1] or ".mp3"
+            if platform == "qq" and ext == ".mp3":
+                file_ext = os.path.splitext(str(audio_info.get("filename") or ""))[1]
+                if file_ext:
+                    ext = file_ext
             temp_original = self._temp_path(f"{song_id}_{int(time.time())}{ext}")
             dl_msg_id = await self._send_track(event, MessageChain([Plain(
                 f"喵~ 本喵去叼第 {num} 首「{title}」了，\n尾巴摇啊摇，稍等一下下喵~"
             )]))
             recall_mids.append(dl_msg_id)
 
-            download_ok = await self.api.download_audio(audio_url, temp_original)
+            download_ok = await self.api.download_audio(
+                audio_url, temp_original, referer=download_referer
+            )
             if not download_ok:
                 return _result(display, "（搬运失败了喵 T_T）", False)
 
@@ -3892,7 +4345,7 @@ class Main(star.Star):
 
             info_msg_id = await self._send_song_with_cover(
                 event, num, title, artists, album, dur_str, cover_url,
-                audio_info.get("level", self.config.get("quality", ""))
+                audio_level
             )
             recall_mids.append(info_msg_id)
 
@@ -3911,7 +4364,9 @@ class Main(star.Star):
                         retry_path = self._temp_path(
                             f"{song_id}_{int(time.time())}_retry{ext}"
                         )
-                        redownload_ok = await self.api.download_audio(audio_url, retry_path)
+                        redownload_ok = await self.api.download_audio(
+                            audio_url, retry_path, referer=download_referer
+                        )
                         if redownload_ok:
                             try:
                                 if temp_original and os.path.exists(temp_original):

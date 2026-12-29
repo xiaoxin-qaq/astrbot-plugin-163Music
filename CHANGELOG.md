@@ -3,6 +3,20 @@
 > 本项目采用 **MIT + No Capture License (MITNC-1.1)**，详见根目录 [LICENSE](LICENSE)。
 > 该许可属于 source-available 许可，并非 OSI 认证的开源许可证。
 
+## [2.0.0]
+
+### 新增
+- 插件更名为「猫猫播放器」，版本升级到 2.0.0，并更换新头像
+- 接入 QQ 音乐（企鹅音乐）：基于 `xiaoxin-qaq/QQmusicapi` 的 REST 接口实现搜索、歌手、
+  歌曲详情、播放地址（master / hires / lossless / high / standard）与歌词
+- 新增 `/QQmusic <关键词>` 指令，直接使用企鹅音乐搜歌
+- `/点歌` 在搜索前增加平台选择：`1` 网易云音乐、`2` 企鹅音乐（QQ 音乐）
+- 新增配置项 `qq_api_url`、`qq_quality`、`qq_cookie`
+
+### 变更
+- 点歌列表标题会标注当前平台（【网易云】/【企鹅音乐】）
+- 启动时同时检查 QQ 音乐 API 可达性
+
 ## [1.6.2]
 
 ### 文档

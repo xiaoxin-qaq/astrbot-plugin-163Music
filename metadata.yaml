@@ -1,7 +1,7 @@
 name: "astrbot_plugin_163music"
-display_name: "网易云音乐点歌插件"
-desc: "网易云音乐点歌插件"
+display_name: "猫猫播放器"
+desc: "网易云音乐 & QQ 音乐（企鹅音乐）双平台点歌播放器"
 author: "xiaoxin"
 repo: "https://github.com/xiaoxin-qaq/astrbot-plugin-163Music"
-version: "1.6.2"
+version: "2.0.0"
 config: true

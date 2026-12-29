@@ -1,10 +1,10 @@
 <div align="center">
 
-# 🎧 网易云音乐点歌插件
+# 🐱 猫猫播放器
 
-**把想听的歌，交给一只会叼歌的猫娘。**
+**把想听的歌，交给一只会叼歌的猫娘。网易云 & 企鹅音乐双平台点歌。**
 
-基于 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的网易云音乐点歌、歌单下载与逐字歌词内嵌插件。
+基于 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的网易云音乐 / QQ 音乐（企鹅音乐）点歌、歌单下载与逐字歌词内嵌插件。
 
 <p>
   <img alt="AstrBot" src="https://img.shields.io/badge/AstrBot-Plugin-ff69b4?style=flat-square">
@@ -16,12 +16,12 @@
 </p>
 
 <p>
-  点歌 · 歌单下载 · 多音质 · 逐字歌词 · 语音消息 · 自动清理
+  点歌 · 双平台（网易云 / 企鹅音乐） · 歌单下载 · 多音质 · 逐字歌词 · 语音消息 · 自动清理
 </p>
 
 </div>
 
-> **内置网易云协议直连（WEAPI / EAPI）**，默认不需要先部署 API 服务。  
+> **内置网易云协议直连（WEAPI / EAPI）**，默认不需要先部署 API 服务；QQ 音乐需部署 [xiaoxin-qaq/QQmusicapi](https://github.com/xiaoxin-qaq/QQmusicapi) 并配置 `qq_api_url`。  
 > **ffmpeg 已内嵌**，首次使用无需手动安装。  
 > `/163下载` 会把逐字歌词、翻译、封面和歌曲信息写进音频文件。
 
@@ -34,7 +34,7 @@
 
 | 🎵 **点歌** | 🎚️ **多音质** | 🧾 **信息卡** |
 |:---:|:---:|:---:|
-| `/点歌` / `/163music`<br>搜歌曲或歌手，列表选歌、翻页 | 超清母带、杜比、无损、Hi-Res<br>按账号 VIP 自动降级 | 封面 + 歌名 + 歌手<br>专辑 + 时长 + 音质 |
+| `/点歌` / `/QQmusic`<br>选平台后搜歌曲或歌手 | 超清母带、杜比、无损、Hi-Res<br>按账号 VIP 自动降级 | 封面 + 歌名 + 歌手<br>专辑 + 时长 + 音质 |
 | 📁 **文件 + 语音** | 📝 **逐字歌词内嵌** | 🧹 **自动收尾** |
 | 音频文件 + WAV 语音<br>失败时补播放链接 | `/163下载` 写入增强型 LRC<br>网易云 / AMLL / QQ 音乐三来源 + 翻译 | 点歌 1:50、下载 100 秒<br>无操作自动清理中间消息 |
 | 📚 **歌单下载** | 🔐 **扫码登录** | 🛡️ **LLM 隔离** |
@@ -50,7 +50,7 @@
 
 ```text
 插件目录：astrbot_plugin_163music
-显示名称：网易云音乐点歌插件
+显示名称：猫猫播放器
 ```
 
 ### 2. 配置（可选）
@@ -60,6 +60,9 @@
 ```yaml
 use_internal: true          # 使用内置网易云协议直连，默认开启
 quality: "jymaster"
+qq_api_url: "http://127.0.0.1:3001"   # QQ 音乐 API（xiaoxin-qaq/QQmusicapi）
+qq_quality: "lossless"
+qq_cookie: ""
 search_limit: 30
 page_size: 10
 max_fetch_songs: 1000
@@ -68,6 +71,12 @@ cookie: ""
 
 `use_internal` 默认开启，直接使用插件内置的 WEAPI / EAPI 加解密，不需要部署 NeteaseCloudMusicApi。  
 只有关闭它时才需要填写 `api_url`，作为备用接口地址。
+
+QQ 音乐（企鹅音乐）需要部署 [xiaoxin-qaq/QQmusicapi](https://github.com/xiaoxin-qaq/QQmusicapi)，默认地址 `http://127.0.0.1:3001`：
+```bash
+qqmusic-api --host 0.0.0.0 --port 3001
+```
+`qq_cookie` 可填 `uin=123456; qm_keyst=Q_H_L_xxx`，留空则匿名请求。
 
 `cookie` 推荐留空，扫码登录后会自动写入。
 
@@ -100,8 +109,9 @@ ffmpeg 已放在项目的 `ffmpeg/` 目录中；没有现成 ffmpeg 时，插件
 
 | 命令 | 说明 | 权限 |
 |:---:|:---:|:---:|
-| `/点歌 <关键词>` | 搜索歌曲并展示列表 | 所有人 |
+| `/点歌 <关键词>` | 先选平台（1 网易云 / 2 企鹅音乐），再搜歌曲或歌手 | 所有人 |
 | `/163music <关键词>` | 与 `/点歌` 相同的入口 | 所有人 |
+| `/QQmusic <关键词>` | 直接用企鹅音乐（QQ 音乐）搜索歌曲 | 所有人 |
 | `/163下载` | 查看并下载自己的歌单（需登录） | 所有人 |
 | `/163下载 <歌单ID>` | 下载指定歌单 | 所有人 |
 | `/163下载 <分享链接>` | 粘贴网易云歌单分享链接 | 所有人 |
@@ -113,7 +123,8 @@ ffmpeg 已放在项目的 `ffmpeg/` 目录中；没有现成 ffmpeg 时，插件
 | `/login` | 扫码登录网易云账号 | 管理员 |
 | `/logins` | 查看登录状态与 VIP 信息 | 管理员 |
 
-> 💡 点歌回复多个数字时只取第一个；歌单下载需要先 `/login`。  
+> 💡 `/点歌` 会先选择平台：`1` 网易云音乐、`2` 企鹅音乐（QQ 音乐）；`/QQmusic` 直接走企鹅音乐。  
+> 点歌回复多个数字时只取第一个；歌单下载需要先 `/login`。  
 > 点歌和下载的中间提示都会在发送完成后自动撤回，尽量只留下歌曲文件与语音。
 
 ---
@@ -171,6 +182,9 @@ SVIP 可用全部音质；普通 VIP 会剔除母带与杜比；无 VIP 时回�
 | `use_internal` | bool | `true` | 使用内置网易云协议直连，无需外部 API |
 | `api_url` | string | `http://127.0.0.1:3000` | 关闭内置直连后使用的备用 API 地址 |
 | `quality` | string | `jymaster` | 点歌优先音质 |
+| `qq_api_url` | string | `http://127.0.0.1:3001` | QQ 音乐 API 服务地址（xiaoxin-qaq/QQmusicapi） |
+| `qq_quality` | string | `lossless` | QQ 音乐优先音质：`master` / `hires` / `lossless` / `high` / `standard` |
+| `qq_cookie` | text | 空 | QQ 音乐登录凭证，如 `uin=123456; qm_keyst=Q_H_L_xxx` |
 | `search_limit` | int | `30` | 搜索抓取数量，实际不低于 `page_size × 3` |
 | `page_size` | int | `10` | 列表每页显示数量 |
 | `max_fetch_songs` | int | `1000` | 歌单最大抓取数，上限 1000 |
