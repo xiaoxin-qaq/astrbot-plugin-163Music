@@ -13,9 +13,16 @@ import os
 import random
 import re
 import time
+import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
+
+try:
+    from astrbot.api import logger
+except ImportError:  # 独立运行时没有 AstrBot
+    import logging
+    logger = logging.getLogger("qqmusic_direct")
 
 try:
     from .qqmusic_lyrics import _decode_lyric_field
@@ -63,6 +70,10 @@ PT_DAID = "383"
 PT_3RD_AID = "100497308"
 PT_U1 = "https://graph.qq.com/oauth2.0/login_jump"
 PT_CLIENT_ID = PT_3RD_AID
+
+PTQRSHOW_URL = "https://xui.ptlogin2.qq.com/ssl/ptqrshow"
+PTQRLOGIN_URL = "https://ssl.ptlogin2.qq.com/ptqrlogin"
+
 
 
 class QQMusicError(RuntimeError):
@@ -124,6 +135,11 @@ def _zzc_sign(payload: bytes) -> str:
     return f"zzc{part1}{b64}{part2}".lower()
 
 
+def html_unescape(value: str) -> str:
+    import html
+    return html.unescape(value or "")
+
+
 def _parse_cookies(set_cookie_headers: List[str]) -> Dict[str, str]:
     jar: Dict[str, str] = {}
     for header in set_cookie_headers:
@@ -149,6 +165,7 @@ class QQMusicDirectAPI:
         self.login_file = os.path.join(data_dir, "qq_login.json")
         self.device = self._load_or_create_device()
         self.credential = self._load_credential()
+        self._qr_states: Dict[str, Dict[str, Any]] = {}
         self._timeout = aiohttp.ClientTimeout(total=20, sock_connect=8)
 
     # ---------- 设备与凭证 ----------
@@ -294,7 +311,7 @@ class QQMusicDirectAPI:
     async def _post_cgi(self, module: str, method: str, param: Dict[str, Any],
                         *, platform: str = "android", comm: Optional[Dict[str, Any]] = None,
                         bypass: bool = False, preserve_bool: bool = False,
-                        sign: bool = False) -> Any:
+                        sign: bool = False, req_key: str = "req_0") -> Any:
         if comm is None:
             if bypass:
                 comm = self._comm_bypass()
@@ -306,7 +323,7 @@ class QQMusicDirectAPI:
                 comm = self._comm_android()
         payload: Dict[str, Any] = {
             "comm": comm,
-            "req_0": {
+            req_key: {
                 "module": module,
                 "method": method,
                 "param": param if preserve_bool else _bool_to_int(param),
@@ -336,9 +353,9 @@ class QQMusicDirectAPI:
         outer = data.get("code", 0)
         if outer not in (0, None):
             raise QQMusicError(f"QQ 音乐网关拒绝 (code={outer})", code=outer, data=data)
-        raw = data.get("req_0")
+        raw = data.get(req_key)
         if not isinstance(raw, dict):
-            raise QQMusicError("QQ 音乐响应缺少 req_0")
+            raise QQMusicError(f"QQ 音乐响应缺少 {req_key}")
         code = raw.get("code", 0)
         if code not in (0, None):
             raise QQMusicError(f"QQ 音乐接口错误 (code={code})", code=code, data=raw.get("data"))
@@ -743,6 +760,12 @@ class QQMusicDirectAPI:
     # ---------- 扫码登录 ----------
 
     async def qr_create(self) -> Tuple[str, str]:
+        """生成 QQ 音乐扫码登录二维码。
+
+        按 qplayer-qqmusic-plugin 的已验证实现：
+        直接 GET ssl.ptlogin2.qq.com/ptqrshow 拿二维码 PNG 与 qrsig Cookie；
+        二维码内容就是这张图本身，QQ音乐 App / QQ / 微信 扫它即可。
+        """
         params = {
             "appid": PT_AID,
             "e": "2",
@@ -753,27 +776,26 @@ class QQMusicDirectAPI:
             "t": str(random.random()),
             "daid": PT_DAID,
             "pt_3rd_aid": PT_3RD_AID,
-            "u1": PT_U1,
         }
         headers = {"User-Agent": WEB_UA, "Referer": "https://xui.ptlogin2.qq.com/"}
         async with self.session.get(
-            "https://xui.ptlogin2.qq.com/ssl/ptqrshow",
-            params=params,
-            headers=headers,
-            timeout=self._timeout,
+            PTQRSHOW_URL, params=params, headers=headers, timeout=self._timeout
         ) as r:
             body = await r.read()
             status = r.status
-            set_cookies = r.headers.getall("Set-Cookie", [])
+            jar = _parse_cookies(r.headers.getall("Set-Cookie", []))
         if status != 200 or not body:
             raise QQMusicError(f"QQ 音乐二维码生成失败: HTTP {status}")
-        jar = _parse_cookies(set_cookies)
         qrsig = jar.get("qrsig") or ""
         if not qrsig:
             raise QQMusicError("QQ 音乐二维码缺少 qrsig")
+        self._qr_states[qrsig] = {"jar": jar}
         return qrsig, base64.b64encode(body).decode("ascii")
 
     async def qr_check(self, qrsig: str) -> Dict[str, Any]:
+        state = self._qr_states.get(qrsig) or {}
+        jar: Dict[str, str] = dict(state.get("jar") or {})
+        jar["qrsig"] = qrsig
         params = {
             "u1": PT_U1,
             "ptqrtoken": str(_hash33(qrsig, 0)),
@@ -784,82 +806,213 @@ class QQMusicDirectAPI:
             "from_ui": "1",
             "ptlang": "2052",
             "action": f"0-0-{int(time.time() * 1000)}",
-            "js_ver": "23111510",
+            "js_ver": "20102616",
             "js_type": "1",
             "login_sig": "",
             "pt_uistyle": "40",
             "aid": PT_AID,
             "daid": PT_DAID,
             "pt_3rd_aid": PT_3RD_AID,
+            "has_onekey": "1",
         }
         headers = {
             "User-Agent": WEB_UA,
             "Referer": "https://xui.ptlogin2.qq.com/",
             "Cookie": f"qrsig={qrsig}",
         }
-        async with self.session.get(
-            "https://ssl.ptlogin2.qq.com/ptqrlogin",
-            params=params,
-            headers=headers,
-            timeout=self._timeout,
-        ) as r:
-            text = await r.text()
+        status, _, text = await self._request_jar(
+            "GET", PTQRLOGIN_URL, headers, jar, params=params, send_cookie=False
+        )
+        if qrsig in self._qr_states:
+            self._qr_states[qrsig]["jar"] = jar
         match = re.search(r"ptuiCB\('(\d+)','[^']*','([^']*)','[^']*','([^']*)'", text)
         if not match:
-            return {"code": -1, "url": "", "message": text[:120]}
-        return {"code": int(match.group(1)), "url": match.group(2), "message": match.group(3)}
+            return {"code": -1, "url": "", "message": text[:120], "cookies": jar}
+        code = int(match.group(1))
+        if code in (65, 0):
+            # 二维码过期或已确认：换票完成后不再需要这份状态
+            if code == 65:
+                self._qr_states.pop(qrsig, None)
+        return {
+            "code": code,
+            "url": html_unescape(match.group(2)),
+            "message": match.group(3),
+            "cookies": jar,
+        }
 
-    async def _get_follow(self, url: str, headers: Dict[str, str],
-                          jar: Dict[str, str], max_hops: int = 5) -> Tuple[str, str, str]:
+    async def _request_jar(self, method: str, url: str, headers: Dict[str, str],
+                           jar: Dict[str, str], *, data: Any = None,
+                           params: Optional[Dict[str, Any]] = None,
+                           send_cookie: bool = True) -> Tuple[int, str, str]:
+        """带 Cookie jar 发请求：手动设置 Cookie 头，并把响应的 Set-Cookie 收进 jar。"""
+        req_headers = dict(headers)
+        if send_cookie and jar:
+            req_headers["Cookie"] = _cookie_header(jar)
+        async with self.session.request(
+            method,
+            url,
+            params=params,
+            data=data,
+            headers=req_headers,
+            timeout=self._timeout,
+            allow_redirects=False,
+        ) as r:
+            raw = await r.read()
+            body_text = raw.decode("utf-8", errors="replace")
+            status = r.status
+            location = r.headers.get("Location") or ""
+            jar.update(_parse_cookies(r.headers.getall("Set-Cookie", [])))
+        return status, location, body_text
+
+    async def _follow_jar(self, url: str, headers: Dict[str, str], jar: Dict[str, str],
+                          max_hops: int = 6) -> Tuple[str, str, int]:
         current = url
         body_text = ""
+        status = 0
         for _ in range(max_hops):
-            req_headers = dict(headers)
-            if jar:
-                req_headers["Cookie"] = _cookie_header(jar)
-            async with self.session.get(
-                current, headers=req_headers, timeout=self._timeout, allow_redirects=False
-            ) as r:
-                body_text = await r.text()
-                status = r.status
-                location = r.headers.get("Location") or ""
-                jar.update(_parse_cookies(r.headers.getall("Set-Cookie", [])))
+            status, location, body_text = await self._request_jar(
+                "GET", current, headers, jar
+            )
             if 300 <= status < 400 and location:
                 current = urllib_join(current, location)
                 continue
             return current, body_text, status
-        return current, body_text, 0
+        return current, body_text, status
 
-    async def exchange_credential(self, check_sig_url: str) -> Dict[str, Any]:
-        jar: Dict[str, str] = {}
-        headers = {
+    async def exchange_credential(self, check_sig_url: str,
+                                  cookies: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        """扫码确认后换取 QQ 音乐凭证。
+
+        按 qplayer-qqmusic-plugin / folia-android 已验证的流程：
+        ① 从 ptqrlogin 返回的 check_sig URL 里取 uin / ptsigx，
+           GET ssl.ptlogin2.graph.qq.com/check_sig（不跟 302，只为拿 Set-Cookie 里的 p_skey）
+        ② POST graph.qq.com/oauth2.0/authorize（g_tk = hash33(p_skey, 5381)），
+           从它自己的 302 Location 里取一次性 code
+        ③ POST musicu QQConnectLogin.LoginServer/QQLogin 用 code 换 musicid / musickey
+        """
+        from urllib.parse import parse_qs, urlparse
+
+        parsed = urlparse(check_sig_url or "")
+        query = parse_qs(parsed.query)
+        uin = (query.get("uin") or [""])[0]
+        ptsigx = (query.get("ptsigx") or [""])[0]
+        raw_check_jar: Dict[str, str] = {}
+        raw_check_status = 0
+        raw_check_location = ""
+        if not uin or not ptsigx:
+            # 兜底：参数名不同的返回链接，直接请求原 URL 并收 Set-Cookie
+            if not check_sig_url:
+                raise QQMusicError("QQ 音乐登录确认链接缺少 uin / ptsigx")
+            try:
+                async with self.session.get(
+                    check_sig_url,
+                    headers={
+                        "User-Agent": WEB_UA,
+                        "Referer": "https://xui.ptlogin2.qq.com/",
+                    },
+                    timeout=self._timeout,
+                    allow_redirects=False,
+                ) as r:
+                    raw_check_status = r.status
+                    raw_check_location = r.headers.get("Location") or ""
+                    raw_check_jar = _parse_cookies(r.headers.getall("Set-Cookie", []))
+            except Exception as e:
+                raise QQMusicError(
+                    f"QQ 音乐登录确认失败: {type(e).__name__}: {e!s}"
+                )
+            if not raw_check_jar.get("p_skey"):
+                raise QQMusicError("QQ 音乐登录确认链接缺少 uin / ptsigx")
+
+        # ① check_sig：不跟随重定向，只收 Set-Cookie
+        check_sig_params = {
+            "uin": uin,
+            "pttype": "1",
+            "service": "ptqrlogin",
+            "nodirect": "0",
+            "ptsigx": ptsigx,
+            "s_url": PT_U1,
+            "ptlang": "2052",
+            "ptredirect": "100",
+            "aid": PT_AID,
+            "daid": PT_DAID,
+            "j_later": "0",
+            "low_login_hour": "0",
+            "regmaster": "0",
+            "pt_login_type": "3",
+            "pt_aid": "0",
+            "pt_aaid": "16",
+            "pt_light": "0",
+            "pt_3rd_aid": PT_3RD_AID,
+        }
+        check_headers = {
             "User-Agent": WEB_UA,
             "Referer": "https://xui.ptlogin2.qq.com/",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         }
-        # ① 跟随 check_sig 跳转，收集 p_skey
-        current = check_sig_url
-        for _ in range(3):
-            req_headers = dict(headers)
-            if jar:
-                req_headers["Cookie"] = _cookie_header(jar)
+        async def _check_sig(url: str, params: Dict[str, Any],
+                             extra_cookie: str = "") -> Tuple[int, Dict[str, str], str]:
+            req_headers = dict(check_headers)
+            if extra_cookie:
+                req_headers["Cookie"] = extra_cookie
             async with self.session.get(
-                current, headers=req_headers, timeout=self._timeout, allow_redirects=False
+                url,
+                params=params,
+                headers=req_headers,
+                timeout=self._timeout,
+                allow_redirects=False,
             ) as r:
-                status = r.status
-                location = r.headers.get("Location") or ""
-                jar.update(_parse_cookies(r.headers.getall("Set-Cookie", [])))
-            if 300 <= status < 400 and location:
-                current = urllib_join(current, location)
-                continue
-            break
-        p_skey = jar.get("p_skey") or ""
-        if not p_skey:
-            raise QQMusicError("QQ 音乐登录检查失败：缺少 p_skey")
+                return (
+                    r.status,
+                    _parse_cookies(r.headers.getall("Set-Cookie", [])),
+                    r.headers.get("Location") or "",
+                )
 
-        # ② authorize 换 code
+        check_jar: Dict[str, str] = dict(raw_check_jar)
+        status = raw_check_status
+        location = raw_check_location
+        try:
+            # 首选 qplayer / qq_direct 使用的 ssl.ptlogin2.graph.qq.com/check_sig
+            if not check_jar.get("p_skey"):
+                status, check_jar, location = await _check_sig(
+                    "https://ssl.ptlogin2.graph.qq.com/check_sig", check_sig_params
+                )
+            if not check_jar.get("p_skey") and cookies:
+                # 部分网络需要带上 ptqrlogin 阶段的 Cookie 再试一次
+                status2, jar2, loc2 = await _check_sig(
+                    "https://ssl.ptlogin2.graph.qq.com/check_sig",
+                    check_sig_params,
+                    _cookie_header(cookies),
+                )
+                if jar2.get("p_skey"):
+                    check_jar, status, location = jar2, status2, loc2
+            if not check_jar.get("p_skey"):
+                # 兜底：直接请求 ptlogin2.qq.com/check_sig（完整的 check_sig URL）
+                status3, jar3, loc3 = await _check_sig(
+                    "https://ptlogin2.qq.com/check_sig",
+                    check_sig_params,
+                    _cookie_header(cookies) if cookies else "",
+                )
+                if jar3.get("p_skey"):
+                    check_jar, status, location = jar3, status3, loc3
+        except Exception as e:
+            raise QQMusicError(
+                f"QQ 音乐登录检查请求失败: {type(e).__name__}: {e!s}"
+            )
+        p_skey = check_jar.get("p_skey") or ""
+        if not p_skey:
+            raise QQMusicError(
+                "QQ 音乐登录检查失败：缺少 p_skey（HTTP "
+                + str(status)
+                + "，cookie 键: "
+                + ",".join(sorted(check_jar.keys())[:12])
+                + "）"
+            )
+        logger.info(
+            f"猫猫播放器: QQ check_sig ok (uin={uin}, cookies={len(check_jar)})"
+        )
+
+        # ② authorize：只带 check_sig 返回的 Cookie，不跟随 302，从 Location 取 code
         gtk = _hash33(p_skey, 5381)
-        params = {
+        authorize_body = {
             "response_type": "code",
             "client_id": PT_CLIENT_ID,
             "redirect_uri": "https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https://y.qq.com/",
@@ -872,63 +1025,115 @@ class QQMusicDirectAPI:
             "openapi": "1010_1030",
             "g_tk": str(gtk),
             "auth_time": str(int(time.time() * 1000)),
-            "ui": f"{os.urandom(4).hex()}-{os.urandom(2).hex()}-4{os.urandom(2).hex()[:3]}-a{os.urandom(2).hex()[:3]}-{os.urandom(6).hex()}",
+            "ui": f"{os.urandom(4).hex()}-{os.urandom(2).hex()}-4{os.urandom(2).hex()[:3]}-8{os.urandom(2).hex()[:3]}-{os.urandom(6).hex()}",
         }
-        authorize_url = "https://graph.qq.com/oauth2.0/authorize"
-        code = ""
-        body_text = ""
-        for hop in range(5):
-            req_headers = {
-                "User-Agent": WEB_UA,
-                "Referer": "https://graph.qq.com/",
-            }
-            if hop == 0:
-                req_headers["Origin"] = "https://graph.qq.com"
-                req_headers["Content-Type"] = "application/x-www-form-urlencoded"
-            if jar:
-                req_headers["Cookie"] = _cookie_header(jar)
-            async with self.session.request(
-                "POST" if hop == 0 else "GET",
-                authorize_url,
-                params=None if hop == 0 else params,
-                data=params if hop == 0 else None,
-                headers=req_headers,
+        authorize_headers = {
+            "User-Agent": WEB_UA,
+            "Referer": "https://xui.ptlogin2.qq.com/",
+            "Origin": "https://graph.qq.com",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Cookie": _cookie_header(check_jar),
+        }
+        try:
+            async with self.session.post(
+                "https://graph.qq.com/oauth2.0/authorize",
+                data=authorize_body,
+                headers=authorize_headers,
                 timeout=self._timeout,
                 allow_redirects=False,
             ) as r:
-                body_text = await r.text()
                 status = r.status
                 location = r.headers.get("Location") or ""
-                jar.update(_parse_cookies(r.headers.getall("Set-Cookie", [])))
-            match = re.search(r"[?&]code=([^&\"'\s]+)", location) or re.search(r"[?&]code=([^&\"'\s]+)", body_text)
-            if match:
-                code = match.group(1)
-                break
-            if 300 <= status < 400 and location:
-                authorize_url = urllib_join("https://graph.qq.com/", location)
-                continue
-            break
-        if not code:
-            raise QQMusicError(f"QQ 音乐授权未拿到 code: {body_text[:120]}")
-
-        # ③ musicu 换 qm_keyst
-        comm = {"ct": "24", "cv": "0", "uin": "0", "format": "json", "g_tk": "5381", "platform": "yqq"}
-        data = await self._post_cgi(
-            "QQConnectLogin.LoginServer",
-            "QQLogin",
-            {"code": code},
-            platform="web",
-            comm=comm,
+                body_text = (await r.read()).decode("utf-8", errors="replace")
+        except Exception as e:
+            raise QQMusicError(
+                f"QQ 音乐授权请求失败: {type(e).__name__}: {e!s}"
+            )
+        match = re.search(r"[?&]code=([^&\"'\s]+)", location) or re.search(
+            r"[?&]code=([^&\"'\s]+)", body_text
         )
-        if not isinstance(data, dict) or not data.get("musickey") or not data.get("musicid"):
-            raise QQMusicError(f"QQ 音乐凭证交换失败: {str(data)[:120]}")
+        if not match:
+            snippet = (location or body_text).replace("\n", " ")[:120]
+            raise QQMusicError(f"QQ 音乐授权未拿到 code: HTTP {status} {snippet}")
+        code = match.group(1)
+        logger.info(f"猫猫播放器: QQ authorize ok (code_len={len(code)})")
+
+        # ③ musicu 换 qm_keyst（QQ 登录用 QQConnectLogin.LoginServer/QQLogin）
+        # 参考 qplayer：comm 只需要 tmeLoginType / 字符集；用 req_0 发起。
+        attempts = [
+            (
+                "req_0",
+                {
+                    "tmeLoginType": 2,
+                    "format": "json",
+                    "inCharset": "utf-8",
+                    "outCharset": "utf-8",
+                },
+            ),
+            (
+                "req_1",
+                {
+                    "tmeLoginType": 2,
+                    "format": "json",
+                    "inCharset": "utf-8",
+                    "outCharset": "utf-8",
+                },
+            ),
+            (
+                "req_0",
+                {
+                    "ct": 24,
+                    "cv": 4747474,
+                    "platform": "yqq.json",
+                    "chid": "0",
+                    "uin": "0",
+                    "g_tk": 5381,
+                    "g_tk_new_20200303": 5381,
+                    "format": "json",
+                    "inCharset": "utf-8",
+                    "outCharset": "utf-8",
+                    "notice": 0,
+                    "need_new_code": 1,
+                    "tmeLoginType": 1,
+                },
+            ),
+        ]
+        data: Any = {}
+        last_exc: Optional[Exception] = None
+        for req_key, comm in attempts:
+            try:
+                data = await self._post_cgi(
+                    "QQConnectLogin.LoginServer",
+                    "QQLogin",
+                    {"code": code},
+                    platform="web",
+                    comm=comm,
+                    req_key=req_key,
+                )
+            except Exception as e:
+                last_exc = e
+                continue
+            if isinstance(data, dict) and data.get("musickey"):
+                break
+        if isinstance(data, dict) and not data.get("musickey"):
+            # 有些响应把凭证包在 data / info 里
+            inner = data.get("data") or data.get("info")
+            if isinstance(inner, dict) and inner.get("musickey"):
+                data = inner
+        if not isinstance(data, dict) or not data.get("musickey"):
+            detail = str(data)[:160] if data else str(last_exc)[:160]
+            raise QQMusicError(f"QQ 音乐凭证交换失败: {detail}")
+        musicid = data.get("musicid") or data.get("str_musicid") or data.get("uin")
+        if not musicid:
+            raise QQMusicError(f"QQ 音乐凭证缺少 musicid: {str(data)[:160]}")
         cred = {
-            "musicid": str(data.get("musicid")),
+            "musicid": str(musicid),
             "musickey": str(data.get("musickey")),
             "loginType": int(data.get("loginType") or 2),
-            "nick": str(data.get("nick") or ""),
-            "logo": str(data.get("logo") or ""),
+            "nick": str(data.get("nick") or data.get("nickname") or ""),
+            "logo": str(data.get("logo") or data.get("headurl") or ""),
             "refresh_key": str(data.get("refresh_key") or ""),
+            "encryptUin": str(data.get("encryptUin") or ""),
             "expiresAt": data.get("expiresAt") or 0,
         }
         self._save_credential(cred)

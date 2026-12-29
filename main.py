@@ -2745,12 +2745,27 @@ class Main(star.Star):
                     url = res.get("url") or ""
                     if not url:
                         continue
-                    try:
-                        cred = await self.qq_api.exchange_credential(url)
-                    except Exception as e:
-                        logger.error(f"猫猫播放器: QQ credential exchange error: {e!s}")
+                    cred = None
+                    last_err: Optional[Exception] = None
+                    for attempt in (1, 2):
+                        try:
+                            cred = await self.qq_api.exchange_credential(
+                                url, res.get("cookies")
+                            )
+                            break
+                        except Exception as e:
+                            last_err = e
+                            logger.error(
+                                "猫猫播放器: QQ credential exchange error "
+                                f"(attempt {attempt}): {e!s}"
+                            )
+                            if attempt == 1:
+                                await asyncio.sleep(1.5)
+                    if not cred:
+                        reason = str(last_err)[:80] if last_err else "未知原因"
                         await event.send(MessageChain([Plain(
                             "呜喵…企鹅音乐的登录凭证没换到…\n"
+                            f"（{reason}）\n"
                             "主人再扫一次 /login 好不好嘛？ (=;ω;=)"
                         )]))
                         return
@@ -2760,6 +2775,12 @@ class Main(star.Star):
                         "契约达成，企鹅音乐登录成功啦喵！\n"
                         + name_line
                         + "以后想听什么歌，摇摇喵的铃铛就好啦~ (=￣ω￣=)"
+                    )]))
+                    return
+                elif code == 68:
+                    await event.send(MessageChain([Plain(
+                        "呜喵…主人在手机上取消了企鹅音乐登录喵…\n"
+                        "想登的话再 /login 画一张吧~"
                     )]))
                     return
                 elif code == 65:

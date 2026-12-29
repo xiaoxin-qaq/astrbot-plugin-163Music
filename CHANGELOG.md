@@ -3,6 +3,18 @@
 > 本项目采用 **MIT + No Capture License (MITNC-1.1)**，详见根目录 [LICENSE](LICENSE)。
 > 该许可属于 source-available 许可，并非 OSI 认证的开源许可证。
 
+## [2.1.1]
+
+### 修复
+- 修复 QQ 音乐扫码登录后「登录凭证没换到」的问题：按已验证的
+  `qplayer-qqmusic-plugin` / `folia-android` 流程重写换票：
+  - 二维码轮询只带 `qrsig` Cookie，并处理 68（手机取消）状态
+  - 从 `ptqrlogin` 返回的 `check_sig` 链接提取 `uin` / `ptsigx`，
+    请求 `ssl.ptlogin2.graph.qq.com/check_sig`（不跟随 302）获取 `p_skey`
+  - 用 `p_skey` 计算 `g_tk`，POST `graph.qq.com/oauth2.0/authorize` 取一次性 `code`
+  - 用 `QQConnectLogin.LoginServer/QQLogin` 换 `musicid` / `musickey`，并兼容多种请求格式
+- 换票失败时，提示里附带具体失败原因（缺少 p_skey / 未拿到 code / 凭证交换失败），便于排查
+
 ## [2.1.0]
 
 ### 修复
