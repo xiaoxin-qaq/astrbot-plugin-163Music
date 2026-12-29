@@ -40,23 +40,5 @@
     "label": "网易云 Cookie",
     "description": "网易云音乐Cookie可直接使用/login指令进行抓取",
     "default": ""
-  },
-  "qq_api_url": {
-    "type": "string",
-    "label": "QQ 音乐 API 地址",
-    "description": "xiaoxin-qaq/QQmusicapi 服务地址，例如 http://127.0.0.1:3001（默认端口 3001，避免与网易云 API 冲突）",
-    "default": "http://127.0.0.1:3001"
-  },
-  "qq_quality": {
-    "type": "string",
-    "label": "QQ 音乐音质",
-    "description": "QQ 音乐点歌优先音质：master(臻品母带) / hires(Hi-Res) / lossless(无损) / high(320k) / standard(128k)",
-    "default": "lossless"
-  },
-  "qq_cookie": {
-    "type": "text",
-    "label": "QQ 音乐登录凭证",
-    "description": "QQ 音乐 Cookie，例如 uin=123456; qm_keyst=Q_H_L_xxx；留空则匿名请求（部分歌曲需要登录）",
-    "default": ""
   }
 }
