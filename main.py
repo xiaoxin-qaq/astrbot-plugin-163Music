@@ -2208,6 +2208,34 @@ class Main(star.Star):
         self._pending_recall_times.pop(int(msg_id), None)
         return await self._recall(event, msg_id)
 
+    async def _recall_quiet(self, event: AstrMessageEvent, msg_id: Optional[int]) -> bool:
+        """尽力撤回单条消息；失败不重试、不报错（切换列表时用）。"""
+        if not msg_id:
+            return False
+        sid = event.get_session_id()
+        pending = self.download_pending_recall.get(sid) or []
+        self.download_pending_recall[sid] = [m for m in pending if int(m) != int(msg_id)]
+        self._pending_recall_times.pop(int(msg_id), None)
+        return await self._recall(event, msg_id)
+
+    async def _switch_list_cleanup(self, event: AstrMessageEvent, session_id: str) -> None:
+        """切换到新列表时，尽力撤回上一个会话的列表与提示（失败就放弃）。"""
+        old_us = self.waiting_users.pop(session_id, None)
+        seen: set = set()
+        ids: List[int] = []
+        if old_us:
+            for mid in [old_us.get("msg_id"), *(old_us.get("list_msg_ids") or [])]:
+                if mid and int(mid) not in seen:
+                    seen.add(int(mid))
+                    ids.append(int(mid))
+        pending = self.download_pending_recall.pop(session_id, None) or []
+        for mid in pending:
+            if mid and int(mid) not in seen:
+                seen.add(int(mid))
+                ids.append(int(mid))
+        for mid in ids:
+            await self._recall_quiet(event, mid)
+
     def _load_saved_cookie(self):
         if self.config.get("cookie"):
             return
@@ -2417,7 +2445,8 @@ class Main(star.Star):
     async def _download_timeout_watchdog(self, session_id: str):
         """下载会话看门狗：100 秒没有新的点歌/下载操作时收尾。
 
-        收尾时把列表、选择提示、中间提示和用户指令全部撤回，只保留歌曲文件。
+        收尾时撤回选择提示、中间提示和用户指令；下载歌曲列表保留，
+        等用户切换到其他列表时才撤回上一张。
         """
         try:
             while True:
@@ -2440,23 +2469,17 @@ class Main(star.Star):
                     self.download_pending_recall.pop(session_id, None)
                     return
 
-                # 超时后列表和选择提示都已经点不动了：全部撤回，只保留歌曲文件。
-                # 歌曲列表不经过 _send_download_msg，需要单独撤回。
-                list_ids: List[Optional[int]] = list(us.get("list_msg_ids") or [])
-                if not list_ids and us.get("msg_id"):
-                    list_ids = [us.get("msg_id")]
-                await self._recall_ids(event, list_ids)
+                # 超时收尾：下载歌曲列表不在撤回范围，保留给用户继续选；
+                # 选择提示、中间提示和用户指令撤回。
+                keep_ids: List[Optional[int]] = []
+                if us.get("stage") == "track":
+                    if us.get("msg_id"):
+                        keep_ids.append(us.get("msg_id"))
+                    keep_ids.extend(us.get("list_msg_ids") or [])
+                await self._recall_pending_except(event, keep_ids)
                 # 撤回期间如果主人已经开了新会话，就不要动新会话的待撤回消息
                 if self.waiting_users.get(session_id) is not None:
                     return
-                # 列表可能同时记在待撤回列表里，去重避免重复撤回
-                list_id_set = {int(mid) for mid in list_ids if mid}
-                if list_id_set:
-                    pending = self.download_pending_recall.get(session_id) or []
-                    self.download_pending_recall[session_id] = [
-                        mid for mid in pending if int(mid) not in list_id_set
-                    ]
-                await self._recall_pending_except(event, [])
                 self.download_pending_recall.pop(session_id, None)
                 return
         except asyncio.CancelledError:
@@ -2583,6 +2606,10 @@ class Main(star.Star):
 
     async def _handle_music_request(self, event: AstrMessageEvent, keyword: str = ""):
         self._disable_llm(event)
+        session_id = event.get_session_id()
+        self._stop_song_timer(session_id)
+        self._stop_download_timer(session_id)
+        await self._switch_list_cleanup(event, session_id)
         logger.info(f"Netease Music plugin: music request, keyword={keyword!r}")
         if not keyword.strip():
             await event.send(MessageChain([Plain(
@@ -2599,6 +2626,10 @@ class Main(star.Star):
 
     async def _handle_qq_music_request(self, event: AstrMessageEvent, keyword: str = ""):
         self._disable_llm(event)
+        session_id = event.get_session_id()
+        self._stop_song_timer(session_id)
+        self._stop_download_timer(session_id)
+        await self._switch_list_cleanup(event, session_id)
         logger.info(f"Netease Music plugin: QQmusic request, keyword={keyword!r}")
         if not keyword.strip():
             await event.send(MessageChain([Plain(
@@ -2615,8 +2646,7 @@ class Main(star.Star):
         session_id = event.get_session_id()
         self._stop_song_timer(session_id)
         self._stop_download_timer(session_id)
-        self.waiting_users.pop(session_id, None)
-        self.download_pending_recall.pop(session_id, None)
+        await self._switch_list_cleanup(event, session_id)
 
         raw = self._get_plain_text(event)
         raw = re.sub(r"^[/!！]?163下载\s*", "", raw).strip()
@@ -3065,6 +3095,7 @@ class Main(star.Star):
             event.stop_event()
             self._stop_download_timer(session_id)
             self.waiting_users.pop(session_id, None)
+            await self._recall_quiet(event, us.get("msg_id"))
             self._track_user_message(event)
             pl = playlists[num - 1]
             await self.show_playlist_tracks(event, pl.get("id"), pl.get("name", ""))
@@ -3327,7 +3358,13 @@ class Main(star.Star):
 
         chain = MessageChain([Plain("\n".join(lines))])
         if us.get("stage") == "track":
-            msg_id = await self._send_download_msg(event, chain)
+            # 下载歌曲列表不进入待撤回队列（不随超时/批次结束被撤回）；
+            # 只在切换到新列表（翻页 / 重新搜索 / 换歌单）时撤回上一张列表。
+            old_msg_id = us.get("msg_id")
+            if old_msg_id:
+                await self._recall_quiet(event, old_msg_id)
+            msg_id = await self._send_track(event, chain)
+            us["list_msg_ids"] = [int(msg_id)] if msg_id else []
         else:
             msg_id = await self._send_track(event, chain)
             if msg_id:
