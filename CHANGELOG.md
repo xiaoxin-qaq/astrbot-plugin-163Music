@@ -3,6 +3,17 @@
 > 本项目采用 **MIT + No Capture License (MITNC-1.1)**，详见根目录 [LICENSE](LICENSE)。
 > 该许可属于 source-available 许可，并非 OSI 认证的开源许可证。
 
+## [2.1.3]
+
+### 修复
+- 修复 QQ 音乐扫码登录 `p_skey` 为空的问题：ptlogin 会为多个域名下发同名
+  `p_skey`（真实值 + 空值 + `p_skey_forbid`），旧代码把所有 `Set-Cookie`
+  压平成 name -> value 字典，空值会覆盖真实 `p_skey`，导致 `graph.qq.com`
+  拿不到有效会话。现改为按域名 / 路径区分的 CookieJar：
+  - 请求 `graph.qq.com/oauth2.0/authorize` 时只发送属于该域名的 Cookie
+  - 同名 Cookie 优先取非空且路径最匹配的值
+  - 兼容过期 / 删除类 Set-Cookie（Max-Age=0 / 已过期）
+
 ## [2.1.1]
 
 ### 修复

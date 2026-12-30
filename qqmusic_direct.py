@@ -155,6 +155,184 @@ def _cookie_header(jar: Dict[str, str]) -> str:
     return "; ".join(f"{k}={v}" for k, v in jar.items() if v)
 
 
+class CookieJar:
+    """按域名/路径区分的 Cookie 容器。
+
+    ptlogin 会同时为多个域名下发同名 Cookie（例如 p_skey 有真实值，
+    也有给其他域名的空 p_skey=; 和 p_skey_forbid）。如果压平成
+    name -> value 的字典，空值会把真实 p_skey 覆盖掉，graph.qq.com
+    就拿不到有效会话，authorize 只会返回授权页而不是带 code 的跳转。
+    """
+
+    def __init__(self) -> None:
+        self._cookies: List[Dict[str, Any]] = []
+        self._seq = 0
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, str]]) -> "CookieJar":
+        jar = cls()
+        for key, value in (data or {}).items():
+            jar._cookies.append({
+                "name": str(key),
+                "value": str(value),
+                "domain": "qq.com",
+                "path": "/",
+                "hostOnly": False,
+                "expiresAt": 0,
+                "seq": jar._next_seq(),
+            })
+        return jar
+
+    def _next_seq(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    @staticmethod
+    def _default_path(url: str) -> str:
+        path = urllib.parse.urlparse(url).path or "/"
+        index = path.rfind("/")
+        return "/" if index <= 0 else path[:index]
+
+    def _store_one(self, header: str, url: str) -> None:
+        segments = header.split(";")
+        pair = segments[0].strip()
+        if "=" not in pair:
+            return
+        name, value = pair.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if not name:
+            return
+        domain = ""
+        path = ""
+        expires_at = 0.0
+        for segment in segments[1:]:
+            if "=" not in segment:
+                continue
+            key, attr = segment.split("=", 1)
+            key = key.strip().lower()
+            attr = attr.strip()
+            if key == "domain":
+                domain = attr.lstrip(".").lower()
+            elif key == "path":
+                path = attr
+            elif key == "max-age":
+                try:
+                    expires_at = time.time() + int(attr)
+                except ValueError:
+                    pass
+            elif key == "expires":
+                try:
+                    from email.utils import parsedate_to_datetime
+                    expires_at = parsedate_to_datetime(attr).timestamp()
+                except Exception:
+                    pass
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        host_only = not domain
+        if not domain:
+            domain = host
+        if not path:
+            path = self._default_path(url)
+        if expires_at and expires_at <= time.time():
+            # 过期 / 删除：移除同 name+domain+path 的旧值
+            self._cookies = [
+                c for c in self._cookies
+                if not (
+                    c["name"] == name
+                    and c["domain"] == domain
+                    and c["path"] == path
+                )
+            ]
+            return
+        # 替换同名同域同路径的旧 Cookie
+        self._cookies = [
+            c for c in self._cookies
+            if not (
+                c["name"] == name
+                and c["domain"] == domain
+                and c["path"] == path
+            )
+        ]
+        self._cookies.append({
+            "name": name,
+            "value": value,
+            "domain": domain,
+            "path": path,
+            "hostOnly": host_only,
+            "expiresAt": expires_at,
+            "seq": self._next_seq(),
+        })
+
+    def store_headers(self, set_cookie_headers: List[str], url: str) -> None:
+        for header in set_cookie_headers or []:
+            self._store_one(header, url)
+
+    def _domain_matches(self, host: str, cookie: Dict[str, Any]) -> bool:
+        if not host:
+            return False
+        domain = cookie["domain"]
+        if cookie["hostOnly"]:
+            return host == domain
+        return host == domain or host.endswith("." + domain)
+
+    @staticmethod
+    def _path_matches(request_path: str, cookie_path: str) -> bool:
+        if request_path == cookie_path:
+            return True
+        if not request_path.startswith(cookie_path):
+            return False
+        return cookie_path.endswith("/") or request_path[len(cookie_path)] == "/"
+
+    def _matching(self, url: str) -> List[Dict[str, Any]]:
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or "").lower()
+        request_path = parsed.path or "/"
+        now = time.time()
+        result = [
+            c for c in self._cookies
+            if (not c["expiresAt"] or c["expiresAt"] > now)
+            and self._domain_matches(host, c)
+            and self._path_matches(request_path, c["path"])
+        ]
+        # 更长的 path 优先；同 path 后写入的优先
+        result.sort(key=lambda c: (len(c["path"]), c["seq"]), reverse=True)
+        return result
+
+    def get(self, name: str, url: Optional[str] = None) -> str:
+        if url:
+            candidates = [c for c in self._matching(url) if c["name"] == name]
+        else:
+            candidates = sorted(
+                [c for c in self._cookies if c["name"] == name],
+                key=lambda c: (len(c["path"]), c["seq"]),
+                reverse=True,
+            )
+        for cookie in candidates:
+            value = str(cookie.get("value") or "").strip()
+            if value:
+                return value
+        return ""
+
+    def header(self, url: str) -> str:
+        matching = self._matching(url)
+        names: List[str] = []
+        for cookie in matching:
+            if cookie["name"] not in names:
+                names.append(cookie["name"])
+        parts = []
+        for name in names:
+            value = self.get(name, url)
+            if value:
+                parts.append(f"{name}={value}")
+        return "; ".join(parts)
+
+    def names(self) -> List[str]:
+        return sorted({c["name"] for c in self._cookies})
+
+    def __bool__(self) -> bool:
+        return bool(self._cookies)
+
+
 class QQMusicDirectAPI:
     """QQ 音乐本地直连客户端。"""
 
@@ -791,16 +969,22 @@ class QQMusicDirectAPI:
             "daid": PT_DAID,
             "pt_3rd_aid": PT_3RD_AID,
         }
-        headers = {"User-Agent": WEB_UA, "Referer": "https://xui.ptlogin2.qq.com/"}
+        headers = {
+            "User-Agent": WEB_UA,
+            "Referer": "https://xui.ptlogin2.qq.com/",
+            # 显式空 Cookie，避免 session jar 残留 Cookie 干扰
+            "Cookie": "",
+        }
         async with self.session.get(
             PTQRSHOW_URL, params=params, headers=headers, timeout=self._timeout
         ) as r:
             body = await r.read()
             status = r.status
-            jar = _parse_cookies(r.headers.getall("Set-Cookie", []))
+            jar = CookieJar()
+            jar.store_headers(r.headers.getall("Set-Cookie", []), PTQRSHOW_URL)
         if status != 200 or not body:
             raise QQMusicError(f"QQ 音乐二维码生成失败: HTTP {status}")
-        qrsig = jar.get("qrsig") or ""
+        qrsig = jar.get("qrsig", PTQRSHOW_URL) or jar.get("qrsig")
         if not qrsig:
             raise QQMusicError("QQ 音乐二维码缺少 qrsig")
         self._qr_states[qrsig] = {"jar": jar}
@@ -808,8 +992,9 @@ class QQMusicDirectAPI:
 
     async def qr_check(self, qrsig: str) -> Dict[str, Any]:
         state = self._qr_states.get(qrsig) or {}
-        jar: Dict[str, str] = dict(state.get("jar") or {})
-        jar["qrsig"] = qrsig
+        jar = state.get("jar")
+        if not isinstance(jar, CookieJar):
+            jar = CookieJar.from_dict(jar if isinstance(jar, dict) else {})
         params = {
             "u1": PT_U1,
             "ptqrtoken": str(_hash33(qrsig, 0)),
@@ -855,13 +1040,17 @@ class QQMusicDirectAPI:
         }
 
     async def _request_jar(self, method: str, url: str, headers: Dict[str, str],
-                           jar: Dict[str, str], *, data: Any = None,
+                           jar: CookieJar, *, data: Any = None,
                            params: Optional[Dict[str, Any]] = None,
                            send_cookie: bool = True) -> Tuple[int, str, str]:
-        """带 Cookie jar 发请求：手动设置 Cookie 头，并把响应的 Set-Cookie 收进 jar。"""
+        """带 Cookie jar 发请求：按目标域名设置 Cookie 头，并收下响应的 Set-Cookie。"""
         req_headers = dict(headers)
         if send_cookie and jar:
-            req_headers["Cookie"] = _cookie_header(jar)
+            cookie_value = jar.header(url)
+            if cookie_value:
+                req_headers["Cookie"] = cookie_value
+            elif "Cookie" not in req_headers:
+                req_headers["Cookie"] = ""
         async with self.session.request(
             method,
             url,
@@ -875,10 +1064,10 @@ class QQMusicDirectAPI:
             body_text = raw.decode("utf-8", errors="replace")
             status = r.status
             location = r.headers.get("Location") or ""
-            jar.update(_parse_cookies(r.headers.getall("Set-Cookie", [])))
+            jar.store_headers(r.headers.getall("Set-Cookie", []), url)
         return status, location, body_text
 
-    async def _follow_jar(self, url: str, headers: Dict[str, str], jar: Dict[str, str],
+    async def _follow_jar(self, url: str, headers: Dict[str, str], jar: CookieJar,
                           max_hops: int = 6) -> Tuple[str, str, int]:
         current = url
         body_text = ""
@@ -913,7 +1102,7 @@ class QQMusicDirectAPI:
 
         uin = _raw_query_value(check_sig_url, "uin")
         ptsigx = _raw_query_value(check_sig_url, "ptsigx")
-        raw_check_jar: Dict[str, str] = {}
+        raw_check_jar = CookieJar()
         raw_check_status = 0
         raw_check_location = ""
         if not uin or not ptsigx:
@@ -926,19 +1115,31 @@ class QQMusicDirectAPI:
                     headers={
                         "User-Agent": WEB_UA,
                         "Referer": "https://xui.ptlogin2.qq.com/",
+                        "Cookie": "",
                     },
                     timeout=self._timeout,
                     allow_redirects=False,
                 ) as r:
                     raw_check_status = r.status
                     raw_check_location = r.headers.get("Location") or ""
-                    raw_check_jar = _parse_cookies(r.headers.getall("Set-Cookie", []))
+                    raw_check_jar = CookieJar()
+                    raw_check_jar.store_headers(
+                        r.headers.getall("Set-Cookie", []), check_sig_url
+                    )
             except Exception as e:
                 raise QQMusicError(
                     f"QQ 音乐登录确认失败: {type(e).__name__}: {e!s}"
                 )
             if not raw_check_jar.get("p_skey"):
                 raise QQMusicError("QQ 音乐登录确认链接缺少 uin / ptsigx")
+
+        # 把调用方传入的 Cookie 转成按域名区分的 CookieJar
+        if isinstance(cookies, CookieJar):
+            jar = cookies
+        elif isinstance(cookies, dict):
+            jar = CookieJar.from_dict(cookies)
+        else:
+            jar = CookieJar()
 
         # ① check_sig：不跟随重定向，只收 Set-Cookie
         check_sig_params = {
@@ -968,7 +1169,7 @@ class QQMusicDirectAPI:
             "Cookie": "",
         }
         async def _check_sig(url: str, params: Dict[str, Any],
-                             extra_cookie: str = "") -> Tuple[int, Dict[str, str], str]:
+                             extra_cookie: str = "") -> Tuple[int, CookieJar, str]:
             req_headers = dict(check_headers)
             if extra_cookie:
                 req_headers["Cookie"] = extra_cookie
@@ -979,59 +1180,88 @@ class QQMusicDirectAPI:
                 timeout=self._timeout,
                 allow_redirects=False,
             ) as r:
+                new_jar = CookieJar()
+                new_jar.store_headers(r.headers.getall("Set-Cookie", []), url)
                 return (
                     r.status,
-                    _parse_cookies(r.headers.getall("Set-Cookie", [])),
+                    new_jar,
                     r.headers.get("Location") or "",
                 )
 
-        check_jar: Dict[str, str] = dict(raw_check_jar)
+        check_jar = raw_check_jar
         status = raw_check_status
         location = raw_check_location
+
+        def _graph_p_skey(cj: CookieJar) -> str:
+            return (
+                cj.get("p_skey", "https://graph.qq.com/oauth2.0/authorize")
+                or cj.get("p_skey")
+            )
+
         try:
             # 首选 qplayer / qq_direct 使用的 ssl.ptlogin2.graph.qq.com/check_sig
-            if not check_jar.get("p_skey"):
-                status, check_jar, location = await _check_sig(
+            if not _graph_p_skey(check_jar):
+                status, new_jar, location = await _check_sig(
                     "https://ssl.ptlogin2.graph.qq.com/check_sig", check_sig_params
                 )
-            if not check_jar.get("p_skey") and cookies:
+                if _graph_p_skey(new_jar):
+                    check_jar = new_jar
+            if not _graph_p_skey(check_jar) and isinstance(cookies, CookieJar) and cookies:
                 # 部分网络需要带上 ptqrlogin 阶段的 Cookie 再试一次
                 status2, jar2, loc2 = await _check_sig(
                     "https://ssl.ptlogin2.graph.qq.com/check_sig",
                     check_sig_params,
-                    _cookie_header(cookies),
+                    cookies.header("https://ssl.ptlogin2.graph.qq.com/check_sig"),
                 )
-                if jar2.get("p_skey"):
+                if _graph_p_skey(jar2):
                     check_jar, status, location = jar2, status2, loc2
-            if not check_jar.get("p_skey"):
+            if not _graph_p_skey(check_jar):
                 # 兜底：直接请求 ptlogin2.qq.com/check_sig（完整的 check_sig URL）
                 status3, jar3, loc3 = await _check_sig(
                     "https://ptlogin2.qq.com/check_sig",
                     check_sig_params,
-                    _cookie_header(cookies) if cookies else "",
+                    cookies.header("https://ptlogin2.qq.com/check_sig")
+                    if isinstance(cookies, CookieJar) else "",
                 )
-                if jar3.get("p_skey"):
+                if _graph_p_skey(jar3):
                     check_jar, status, location = jar3, status3, loc3
         except Exception as e:
             raise QQMusicError(
                 f"QQ 音乐登录检查请求失败: {type(e).__name__}: {e!s}"
             )
-        p_skey = check_jar.get("p_skey") or ""
+        p_skey = _graph_p_skey(check_jar)
         if not p_skey:
-            state = "p_skey 为空" if "p_skey" in check_jar else "没有 p_skey"
+            has_empty = any(
+                c.get("name") == "p_skey" and not str(c.get("value") or "").strip()
+                for c in check_jar._cookies
+            )
+            state = "p_skey 为空" if has_empty else "没有 p_skey"
             raise QQMusicError(
                 "QQ 音乐登录检查失败："
                 + state
                 + "（HTTP "
                 + str(status)
                 + "，cookie 键: "
-                + ",".join(sorted(check_jar.keys())[:12])
+                + ",".join(check_jar.names()[:12])
                 + "，Location: "
                 + (location or "")[:60]
                 + "）"
             )
+        # 把 check_sig 拿到的 Cookie 合并回 jar（覆盖同名同域同路径，刷新顺序），供后续步骤使用
+        for cookie in check_jar._cookies:
+            jar._cookies = [
+                c for c in jar._cookies
+                if not (
+                    c["name"] == cookie["name"]
+                    and c["domain"] == cookie["domain"]
+                    and c["path"] == cookie["path"]
+                )
+            ]
+            merged = dict(cookie)
+            merged["seq"] = jar._next_seq()
+            jar._cookies.append(merged)
         logger.info(
-            f"猫猫播放器: QQ check_sig ok (uin={uin}, cookies={len(check_jar)})"
+            f"猫猫播放器: QQ check_sig ok (uin={uin}, cookies={len(check_jar._cookies)})"
         )
 
         # ② authorize：只带 check_sig 返回的 Cookie，不跟随 302，从 Location 取 code
@@ -1051,16 +1281,17 @@ class QQMusicDirectAPI:
             "auth_time": str(int(time.time() * 1000)),
             "ui": f"{os.urandom(4).hex()}-{os.urandom(2).hex()}-4{os.urandom(2).hex()[:3]}-8{os.urandom(2).hex()[:3]}-{os.urandom(6).hex()}",
         }
+        authorize_url = "https://graph.qq.com/oauth2.0/authorize"
         authorize_headers = {
             "User-Agent": WEB_UA,
             "Referer": "https://xui.ptlogin2.qq.com/",
             "Origin": "https://graph.qq.com",
             "Content-Type": "application/x-www-form-urlencoded",
-            "Cookie": _cookie_header(check_jar) if check_jar else "",
+            "Cookie": jar.header(authorize_url) or "",
         }
         try:
             async with self.session.post(
-                "https://graph.qq.com/oauth2.0/authorize",
+                authorize_url,
                 data=authorize_body,
                 headers=authorize_headers,
                 timeout=self._timeout,
