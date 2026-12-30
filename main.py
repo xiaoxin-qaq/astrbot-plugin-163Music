@@ -2745,22 +2745,19 @@ class Main(star.Star):
                     url = res.get("url") or ""
                     if not url:
                         continue
+                    # check_sig 的 ptsigx 是一次性的，换票失败后不能原样重试，
+                    # 否则第二次只会拿到空的 p_skey，掩盖真正的失败原因。
                     cred = None
                     last_err: Optional[Exception] = None
-                    for attempt in (1, 2):
-                        try:
-                            cred = await self.qq_api.exchange_credential(
-                                url, res.get("cookies")
-                            )
-                            break
-                        except Exception as e:
-                            last_err = e
-                            logger.error(
-                                "猫猫播放器: QQ credential exchange error "
-                                f"(attempt {attempt}): {e!s}"
-                            )
-                            if attempt == 1:
-                                await asyncio.sleep(1.5)
+                    try:
+                        cred = await self.qq_api.exchange_credential(
+                            url, res.get("cookies")
+                        )
+                    except Exception as e:
+                        last_err = e
+                        logger.error(
+                            f"猫猫播放器: QQ credential exchange error: {e!s}"
+                        )
                     if not cred:
                         reason = str(last_err)[:80] if last_err else "未知原因"
                         await event.send(MessageChain([Plain(

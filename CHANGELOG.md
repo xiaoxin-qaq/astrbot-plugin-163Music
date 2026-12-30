@@ -14,6 +14,9 @@
   - 用 `p_skey` 计算 `g_tk`，POST `graph.qq.com/oauth2.0/authorize` 取一次性 `code`
   - 用 `QQConnectLogin.LoginServer/QQLogin` 换 `musicid` / `musickey`，并兼容多种请求格式
 - 换票失败时，提示里附带具体失败原因（缺少 p_skey / 未拿到 code / 凭证交换失败），便于排查
+- 修复 ptsigx 含 `+` 时被解析成空格、导致 check_sig 拿不到有效 p_skey 的问题
+- 不再对一次性 ptsigx 自动重试换票，避免第二次失败覆盖真实原因
+- 隔离 aiohttp session Cookie，避免残留 Cookie 干扰 check_sig / authorize / QQLogin
 
 ## [2.1.0]
 

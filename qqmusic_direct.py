@@ -339,6 +339,18 @@ class QQMusicDirectAPI:
             "User-Agent": ua,
             "Referer": "https://y.qq.com/",
         }
+        if comm is not None:
+            # 显式传入 comm 的请求（例如 QQLogin 换票）不要带 session jar 里的残留 Cookie
+            headers["Cookie"] = ""
+        elif self.is_logged_in():
+            # 已登录的普通接口带上凭证 Cookie（网页/客户端接口都需要）
+            uin = str(self.credential.get("musicid") or "")
+            musickey = str(self.credential.get("musickey") or "")
+            if uin and musickey:
+                headers["Cookie"] = (
+                    f"uin={uin}; qqmusic_uin={uin}; "
+                    f"qm_keyst={musickey}; qqmusic_key={musickey}"
+                )
         async with self.session.post(url, data=body, headers=headers, timeout=self._timeout) as r:
             text = await r.text()
             status = r.status
@@ -687,6 +699,8 @@ class QQMusicDirectAPI:
                     f"qm_keyst={self.credential.get('musickey', '')}; "
                     f"qqmusic_key={self.credential.get('musickey', '')}"
                 )
+            else:
+                headers["Cookie"] = ""
             async with self.session.get(
                 MUSICU_URL_RAIN, params=params, headers=headers, timeout=self._timeout
             ) as r:
@@ -890,12 +904,15 @@ class QQMusicDirectAPI:
            从它自己的 302 Location 里取一次性 code
         ③ POST musicu QQConnectLogin.LoginServer/QQLogin 用 code 换 musicid / musickey
         """
-        from urllib.parse import parse_qs, urlparse
+        from urllib.parse import unquote
 
-        parsed = urlparse(check_sig_url or "")
-        query = parse_qs(parsed.query)
-        uin = (query.get("uin") or [""])[0]
-        ptsigx = (query.get("ptsigx") or [""])[0]
+        def _raw_query_value(url: str, key: str) -> str:
+            # 不用 parse_qs：它会把 ptsigx 里的 '+' 解成空格，导致 check_sig 失败
+            m = re.search(r"[?&]" + re.escape(key) + r"=([^&#]*)", url or "")
+            return unquote(m.group(1)) if m else ""
+
+        uin = _raw_query_value(check_sig_url, "uin")
+        ptsigx = _raw_query_value(check_sig_url, "ptsigx")
         raw_check_jar: Dict[str, str] = {}
         raw_check_status = 0
         raw_check_location = ""
@@ -947,6 +964,8 @@ class QQMusicDirectAPI:
         check_headers = {
             "User-Agent": WEB_UA,
             "Referer": "https://xui.ptlogin2.qq.com/",
+            # 显式空 Cookie，阻止 aiohttp session jar 里残留的 Cookie 混进来
+            "Cookie": "",
         }
         async def _check_sig(url: str, params: Dict[str, Any],
                              extra_cookie: str = "") -> Tuple[int, Dict[str, str], str]:
@@ -999,11 +1018,16 @@ class QQMusicDirectAPI:
             )
         p_skey = check_jar.get("p_skey") or ""
         if not p_skey:
+            state = "p_skey 为空" if "p_skey" in check_jar else "没有 p_skey"
             raise QQMusicError(
-                "QQ 音乐登录检查失败：缺少 p_skey（HTTP "
+                "QQ 音乐登录检查失败："
+                + state
+                + "（HTTP "
                 + str(status)
                 + "，cookie 键: "
                 + ",".join(sorted(check_jar.keys())[:12])
+                + "，Location: "
+                + (location or "")[:60]
                 + "）"
             )
         logger.info(
@@ -1032,7 +1056,7 @@ class QQMusicDirectAPI:
             "Referer": "https://xui.ptlogin2.qq.com/",
             "Origin": "https://graph.qq.com",
             "Content-Type": "application/x-www-form-urlencoded",
-            "Cookie": _cookie_header(check_jar),
+            "Cookie": _cookie_header(check_jar) if check_jar else "",
         }
         try:
             async with self.session.post(
