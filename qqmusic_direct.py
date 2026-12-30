@@ -808,6 +808,38 @@ class QQMusicDirectAPI:
         info = data.get("track_info") or data.get("trackInfo") or data.get("song") or data
         return self._normalize_song(info)
 
+    async def get_playlist_detail(self, playlist_id: Any,
+                                 limit: int = 1000) -> Dict[str, Any]:
+        """获取 QQ 歌单详情与歌曲（用户自行提供的歌单链接/ID）。
+
+        不读取登录账号的歌单列表，只读取传入的 playlist_id。
+        """
+        num = max(1, min(int(limit or 100), 1000))
+        data = await self._post_cgi(
+            "music.srfDissInfo.DissInfo",
+            "CgiGetDiss",
+            {
+                "disstid": int(str(playlist_id)),
+                "dirid": 0,
+                "tag": 1,
+                "userinfo": 0,
+                "song_begin": 0,
+                "song_num": num,
+                "orderlist": True,
+                "onlysonglist": False,
+            },
+            platform="web",
+        )
+        data = data or {}
+        dirinfo = data.get("dirinfo") or {}
+        raw_songs = data.get("songlist") or []
+        songs = [s for s in (self._normalize_song(it) for it in raw_songs) if s]
+        return {
+            "name": str(dirinfo.get("title") or dirinfo.get("dissname") or ""),
+            "songlist": songs,
+            "total": data.get("total_song_num") or len(songs),
+        }
+
     async def get_artist_top_songs(self, artist_mid: str, limit: int) -> List[Dict[str, Any]]:
         num = max(1, min(int(limit or 10), 100))
         data = await self._post_cgi(
@@ -823,25 +855,27 @@ class QQMusicDirectAPI:
         return songs[:num]
 
     async def get_audio_url(self, mid: str, media_mid: str = "",
-                            quality: str = "standard") -> Dict[str, Any]:
+                            quality: str = "master") -> Dict[str, Any]:
         """获取播放地址。
 
         按 Rain120/qq-music-api 的协议调用 vkey.GetVkeyServer/CgiGetVkey：
         GET u.y.qq.com/cgi-bin/musicu.fcg?format=json&sign=...&data=...
         返回的 purl 需要拼上响应里的 sip 域名；匿名只能拿到免费歌曲，
         登录后带上 uin / cookie 才能拿到会员歌曲。
+
+        默认从最高音质（master）开始，逐个向下尝试，直到拿到可播放链接。
         """
         mid = str(mid)
         media_mid = str(media_mid or mid)
         uin = str(self.credential.get("musicid") or "0")
         login_flag = 1 if self.is_logged_in() else 0
         guid = self.device.get("open_udid") or DEFAULT_GUID
-        # 按从高到低尝试，免费账号会自动跳过无权限音质
-        quality_order = ["lossless", "high", "standard"]
-        if quality in quality_order:
-            quality_order = quality_order[quality_order.index(quality):] + [
-                q for q in quality_order if quality_order.index(q) < quality_order.index(quality)
-            ]
+        # 从指定音质开始按音质阶梯逐个尝试（master -> hires -> lossless -> high -> standard）
+        requested = str(quality or "master").strip().lower()
+        if requested not in QQ_QUALITY_LADDER:
+            requested = "master"
+        start = QQ_QUALITY_LADDER.index(requested)
+        quality_order = QQ_QUALITY_LADDER[start:]
         for q in quality_order:
             code, ext = QQ_FILE_TYPES.get(q, ("M500", ".mp3"))
             filename = f"{code}{media_mid}{ext}"
@@ -1397,6 +1431,11 @@ class QQMusicDirectAPI:
     async def login_info(self) -> Dict[str, Any]:
         if not self.is_logged_in():
             return {}
+        musicid = str(self.credential.get("musicid") or "")
+        nick = str(self.credential.get("nick") or "")
+        logo = str(self.credential.get("logo") or "")
+        vip_type = 0
+        vip_level = 0
         try:
             data = await self._post_cgi(
                 "music.UserInfo.userInfoServer",
@@ -1404,18 +1443,46 @@ class QQMusicDirectAPI:
                 {},
                 platform="android",
             )
+            info = (data or {}).get("info") or data or {}
+            musicid = str(info.get("musicid") or musicid)
+            nick = str(info.get("nick") or info.get("nickname") or nick)
+            logo = str(info.get("logo") or info.get("headpic") or logo)
+            vip_type = int(info.get("vipType") or info.get("vip_type") or 0)
         except Exception:
-            return {
-                "musicid": self.credential.get("musicid"),
-                "nick": self.credential.get("nick") or "",
-                "logo": self.credential.get("logo") or "",
-            }
-        info = (data or {}).get("info") or data or {}
+            pass
+        # 查询 QQ 音乐 VIP / 绿钻等级
+        try:
+            vip_data = await self._post_cgi(
+                "userInfo.VipQueryServer",
+                "SRFVipQuery_V2",
+                {"uin_list": [musicid]},
+                platform="android",
+            )
+            info_map = ((vip_data or {}).get("infoMap") or {})
+            vip_info = info_map.get(musicid) or info_map.get(int(musicid)) or {}
+            if isinstance(vip_info, dict):
+                super_vip = bool(vip_info.get("iSuperVip"))
+                vip_flag = bool(vip_info.get("iVipFlag"))
+                if super_vip:
+                    vip_type = 2
+                elif vip_flag:
+                    vip_type = 1
+                try:
+                    vip_level = int(
+                        vip_info.get("iCurLevel")
+                        or vip_info.get("iVipLevel")
+                        or 0
+                    )
+                except (TypeError, ValueError):
+                    vip_level = 0
+        except Exception:
+            pass
         return {
-            "musicid": str(info.get("musicid") or self.credential.get("musicid") or ""),
-            "nick": str(info.get("nick") or info.get("nickname") or self.credential.get("nick") or ""),
-            "logo": str(info.get("logo") or info.get("headpic") or self.credential.get("logo") or ""),
-            "vipType": info.get("vipType") or info.get("vip_type") or 0,
+            "musicid": musicid,
+            "nick": nick,
+            "logo": logo,
+            "vipType": vip_type,
+            "vipLevel": vip_level,
         }
 
 

@@ -40,5 +40,11 @@
     "label": "网易云 Cookie",
     "description": "网易云音乐Cookie可直接使用/login指令进行抓取",
     "default": ""
+  },
+  "qq_quality": {
+    "type": "string",
+    "label": "QQ 音乐优先音质",
+    "description": "QQ 音乐点歌/下载默认从最高音质开始，失败会逐个向下尝试：master(臻品母带) / hires(Hi-Res) / lossless(无损) / high(320k) / standard(128k)",
+    "default": "master"
   }
 }

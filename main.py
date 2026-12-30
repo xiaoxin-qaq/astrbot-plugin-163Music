@@ -48,10 +48,8 @@ except ImportError:
     )
 
 try:
-    from .qqmusic_lyrics import QQMusicLyricsClient
     from .qqmusic_direct import QQMusicDirectAPI
 except ImportError:
-    from qqmusic_lyrics import QQMusicLyricsClient
     from qqmusic_direct import QQMusicDirectAPI
 
 from astrbot.api import star, logger
@@ -81,7 +79,7 @@ POINT_SONG_STAGES = ("platform", "type", "artist", "song")
 
 # 下载会话 100 秒没有新的点歌/下载操作时自动收尾
 DOWNLOAD_IDLE_SECONDS = 100
-DOWNLOAD_STAGES = ("track", "dl_type", "dl_artist", "playlist")
+DOWNLOAD_STAGES = ("track", "dl_type", "dl_artist", "playlist", "qqdl_type", "qqdl_artist")
 
 # 音质等级的中文名（展示用，附赠猫娘理解）
 QUALITY_NAMES = {
@@ -102,6 +100,8 @@ PLATFORM_NAMES = {
     "netease": "网易云",
     "qq": "企鹅音乐",
 }
+# QQ 音乐音质从高到低
+QQ_QUALITY_LADDER = ["master", "hires", "lossless", "high", "standard"]
 # QQ 音乐音质中文名（展示用）
 QQ_QUALITY_NAMES = {
     "master": "臻品母带",
@@ -184,10 +184,27 @@ def _clean_lrc_text(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def _drop_empty_lrc_lines(text: str) -> str:
+    """去掉只有时间戳没有歌词的空行，避免播放器显示连续空行/留口。"""
+    out: List[str] = []
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        matches = list(_LRC_TIMESTAMP_RE.finditer(stripped))
+        if matches:
+            body = _LRC_TIMESTAMP_RE.sub("", stripped)
+            body = _LRC_WORD_TAG_RE.sub("", body).strip()
+            if not body or set(body) <= {"/"}:
+                continue
+        out.append(line)
+    return "\n".join(out).strip()
+
+
 def _merge_lrc_lyrics(original: str, translation: str = "") -> str:
     """把翻译按时间轴并进原文，得到播放器可直接显示的双语 LRC。"""
-    original = _clean_lrc_text(original)
-    translation = _clean_lrc_text(translation)
+    original = _drop_empty_lrc_lines(_clean_lrc_text(original))
+    translation = _drop_empty_lrc_lines(_clean_lrc_text(translation))
     if not original:
         return translation
     if not translation:
@@ -382,10 +399,9 @@ def _render_enhanced_lrc(
         translated = nearest_translation(line_start)
         if translated and translated not in line_body:
             line_body += f"  {translated}"
-        if line_body:
+        if line_body.strip():
             output.append(f"[{_format_lrc_time(line_start)}]{line_body}")
-        else:
-            output.append(f"[{_format_lrc_time(line_start)}]")
+        # 空行（只有时间戳）不写入，避免播放器留空
     return "\n".join(output).strip()
 
 
@@ -394,7 +410,7 @@ def _build_enhanced_lrc(yrc_text: str, translation: str = "") -> str:
     return _render_enhanced_lrc(_parse_yrc_lines(yrc_text), translation)
 
 
-_QRC_LINE_RE = re.compile(r"^\[(\d+),(\d+)\](.*)$")
+_QRC_LINE_RE = re.compile(r"^\[(\d+),(\d+)\](.*)$", re.MULTILINE)
 _QRC_WORD_META_RE = re.compile(r"\((\d+),(\d+)\)")
 
 
@@ -1743,6 +1759,7 @@ class Main(star.Star):
         self.config.setdefault("page_size", 10)
         self.config.setdefault("max_fetch_songs", 1000)
         self.config.setdefault("cookie", "")
+        self.config.setdefault("qq_quality", "master")
         # AstrBot 会把配置项的 schema 默认值写进配置，空字符串时回退到默认地址
         api_url = str(self.config.get("api_url") or "").strip()
         self.config["api_url"] = api_url or "http://127.0.0.1:3000"
@@ -1770,7 +1787,6 @@ class Main(star.Star):
             self.api = NeteaseDirectAPI(self.http_session)
         else:
             self.api = NeteaseMusicAPI(self.config["api_url"], self.http_session)
-        self.qqmusic = QQMusicLyricsClient(self.http_session)
 
         # 按 AstrBot 规范统一使用插件数据目录，避免系统临时目录被系统清理后
         # 路径失效（Windows 下会抛 WinError 3），也方便随插件一起备份/删除
@@ -1824,6 +1840,13 @@ class Main(star.Star):
     def _max_fetch(self) -> int:
         """下载歌单时最大抓取的歌曲数量（上限 1000）。"""
         return self._cfg_int("max_fetch_songs", 1000, upper=1000)
+
+    def _qq_quality(self) -> str:
+        """QQ 音乐优先音质：默认最高音质，失败后逐个降级。"""
+        quality = str(self.config.get("qq_quality", "master") or "master").strip().lower()
+        if quality not in QQ_QUALITY_LADDER:
+            quality = "master"
+        return quality
 
     def _ensure_temp_dir(self) -> str:
         """确保临时目录存在后再使用（目录可能被系统或用户清理）。"""
@@ -2507,10 +2530,37 @@ class Main(star.Star):
         return None
 
     @staticmethod
+    def _extract_qq_playlist_id(text: str) -> Optional[int]:
+        """从用户提供的 QQ 歌单链接 / ID 中提取歌单 ID（不读取账号歌单）。"""
+        if not text:
+            return None
+        s = text.strip()
+        if s.isdigit() and len(s) >= 5:
+            return int(s)
+        m = re.search(r"playlist/(\d+)", s)
+        if m:
+            return int(m.group(1))
+        m = re.search(r"[?&](?:disstid|id)=(\d+)", s)
+        if m:
+            return int(m.group(1))
+        return None
+
+    @staticmethod
     def _song_artists(song: Dict[str, Any]) -> str:
         if song.get("artists"):
             return " / ".join(a.get("name", "") for a in song["artists"])
         return " / ".join(ar.get("name", "") for ar in (song.get("ar") or []))
+
+    @staticmethod
+    def _primary_artist(song: Dict[str, Any]) -> str:
+        """主作者（第一个歌手），用于文件名与内嵌标签。"""
+        artists = song.get("artists") or song.get("ar") or []
+        for artist in artists:
+            if isinstance(artist, dict):
+                name = str(artist.get("name") or "").strip()
+                if name:
+                    return name
+        return ""
 
     @staticmethod
     def _song_artist_list(song: Dict[str, Any]) -> List[str]:
@@ -2552,12 +2602,14 @@ class Main(star.Star):
             "  说个歌名或歌手名，本喵竖起耳朵就去叼喵~\n"
             "\n"
             "【歌单下载】\n"
-            "  /163下载              翻出主人的歌单小仓库\n"
+            "  /163下载              翻出主人的歌单小仓库（仅管理员）\n"
             "  /163下载 <歌单ID>     叼回指定歌单\n"
             "  /163下载 <分享链接>   直接贴链接也可以喵\n"
             "  /163下载 <关键词>     搜歌手或歌曲下载\n"
             "  例：/163下载 2935523602\n"
             "  例：/163下载 周杰伦\n"
+            "  /QQ下载 <歌名/歌手>   企鹅音乐下载（按歌名/歌手搜索）\n"
+            "  /QQ下载 <歌单链接/ID> 下载用户提供的 QQ 歌单（不读账号歌单）\n"
             "\n"
             "【翻页与选择】\n"
             "  点歌：回复数字选一首（全局编号）\n"
@@ -2640,6 +2692,48 @@ class Main(star.Star):
             return
         await self.ask_search_type(event, keyword.strip(), "qq")
 
+    @filter.command("QQ下载")
+    async def qq_download_handler(self, event: AstrMessageEvent, keyword: str = ""):
+        self._disable_llm(event)
+        session_id = event.get_session_id()
+        self._stop_song_timer(session_id)
+        self._stop_download_timer(session_id)
+        await self._switch_list_cleanup(event, session_id)
+
+        raw = self._get_plain_text(event)
+        raw = re.sub(r"^[/!！]?QQ下载\s*", "", raw).strip()
+        if not raw:
+            raw = (keyword or "").strip()
+        logger.info(f"猫猫播放器: /QQ下载, raw={raw!r}")
+        if not raw:
+            await event.send(MessageChain([Plain(
+                "喵~ 企鹅音乐下载需要歌名或歌手名喵！\n"
+                "例如：/QQ下载 晴天\n"
+                "或 /QQ下载 周杰伦\n"
+                "也可以贴你自己的 QQ 歌单链接/ID 喵~"
+            )]))
+            return
+        pid = self._extract_qq_playlist_id(raw)
+        if pid is not None:
+            await self._show_qq_playlist_tracks(event, pid, raw)
+            return
+        self._track_user_message(event)
+        msg_id = await self._send_download_msg(event, MessageChain([Plain(
+            f"喵~ 主人想在企鹅音乐下载「{raw}」呀！\n"
+            "回复数字告诉本喵去哪里找：\n"
+            "  1. 搜歌手（按歌手名下载）\n"
+            "  2. 搜歌曲（按歌名下载）"
+        )]))
+        self.waiting_users[session_id] = {
+            "stage": "qqdl_type",
+            "keyword": raw,
+            "expire": time.time() + DOWNLOAD_IDLE_SECONDS,
+            "busy": False,
+            "msg_id": msg_id,
+            "_event": event,
+        }
+        self._start_download_timer(session_id)
+
     @filter.command("163下载")
     async def download_handler(self, event: AstrMessageEvent, playlist_id: str = ""):
         self._disable_llm(event)
@@ -2655,16 +2749,37 @@ class Main(star.Star):
 
         logger.info(f"Netease Music plugin: /163下载, raw={raw!r}")
 
+        is_admin = False
+        try:
+            is_admin = bool(event.is_admin())
+        except Exception:
+            is_admin = False
+
+        if not raw:
+            if not is_admin:
+                await event.send(MessageChain([Plain(
+                    "喵？歌单仓库只有主人能直接翻喵~\n"
+                    "非管理员请在 /163下载 后面加上歌单链接或歌曲信息，\n"
+                    "例如：/163下载 https://music.163.com/playlist?id=2935523602\n"
+                    "或 /163下载 周杰伦 晴天"
+                )]))
+                return
+            if not self.config.get("cookie"):
+                await event.send(MessageChain([Plain(
+                    "呜喵…歌单仓库的门没登录打不开喵…\n"
+                    "主人用 /login 扫一下「喵之契约」，\n"
+                    "给本喵系上项圈好不好嘛？ (=;ω;=)"
+                )]))
+                return
+            await self.show_user_playlists(event)
+            return
+
         if not self.config.get("cookie"):
             await event.send(MessageChain([Plain(
                 "呜喵…歌单仓库的门没登录打不开喵…\n"
                 "主人用 /login 扫一下「喵之契约」，\n"
                 "给本喵系上项圈好不好嘛？ (=;ω;=)"
             )]))
-            return
-
-        if not raw:
-            await self.show_user_playlists(event)
             return
 
         pid = self._extract_playlist_id(raw)
@@ -2872,11 +2987,26 @@ class Main(star.Star):
         if self.qq_api.is_logged_in():
             info = await self.qq_api.login_info()
             nick = info.get("nick") or self.qq_api.credential.get("nick") or "未知"
-            musicid = info.get("musicid") or self.qq_api.credential.get("musicid") or ""
+            try:
+                vip_type = int(info.get("vipType") or 0)
+            except (TypeError, ValueError):
+                vip_type = 0
+            try:
+                vip_level = int(info.get("vipLevel") or 0)
+            except (TypeError, ValueError):
+                vip_level = 0
+            if vip_type >= 2:
+                vip = "超级会员 SVIP"
+            elif vip_type == 1:
+                vip = "绿钻 VIP"
+            else:
+                vip = "普通账号"
+            if vip_level > 0:
+                vip = f"{vip} Lv.{vip_level}"
             lines.append(
                 "【企鹅音乐】已登录\n"
                 f"  昵称：{nick}\n"
-                f"  UIN：{musicid}"
+                f"  VIP等级：{vip}"
             )
         else:
             lines.append("【企鹅音乐】未登录喵…用 /login 选 2 扫码吧~")
@@ -3058,6 +3188,35 @@ class Main(star.Star):
             await self._play_selected_songs(event, songs, [num], us)
             return
 
+        if stage == "qqdl_type":
+            num = nums[0]
+            if num not in (1, 2):
+                return
+            event.stop_event()
+            keyword = us.get("keyword", "")
+            self._stop_download_timer(session_id)
+            self.waiting_users.pop(session_id, None)
+            if num == 1:
+                await self._show_qq_download_artists(event, keyword)
+            else:
+                await self._show_qq_download_songs(event, keyword)
+            await self._recall_and_forget(event, us.get("msg_id"))
+            await self._recall_user_message(event)
+            return
+
+        if stage == "qqdl_artist":
+            num = nums[0]
+            artists = us.get("artists") or []
+            if not (1 <= num <= len(artists)):
+                return
+            event.stop_event()
+            self._stop_download_timer(session_id)
+            self.waiting_users.pop(session_id, None)
+            await self._recall_and_forget(event, us.get("msg_id"))
+            await self._recall_user_message(event)
+            await self._start_qq_download_artist_tracks(event, artists[num - 1])
+            return
+
         if stage == "dl_type":
             num = nums[0]
             if num not in (1, 2):
@@ -3112,7 +3271,9 @@ class Main(star.Star):
             try:
                 for num in nums:
                     if 1 <= num <= len(tracks):
-                        await self.download_selected_track(event, tracks, num)
+                        await self.download_selected_track(
+                            event, tracks, num, us.get("platform", "netease")
+                        )
                         # 批量下载较久时，先收掉接近撤回时限的提示
                         await self._flush_expired_pending(event)
                 # 全部下完再统一撤回提示和数字消息，只留歌曲文件与列表
@@ -3438,6 +3599,89 @@ class Main(star.Star):
             return
         await self._enter_download_tracks(event, songs, f"「{keyword}」的歌，本喵刨出来了")
 
+    async def _show_qq_playlist_tracks(self, event: AstrMessageEvent,
+                                       playlist_id: int, raw: str = ""):
+        try:
+            detail = await self.qq_api.get_playlist_detail(
+                playlist_id, self._max_fetch()
+            )
+        except Exception as e:
+            logger.error(f"猫猫播放器: QQ playlist detail error: {e!s}")
+            await event.send(MessageChain([Plain("呜喵…本喵翻企鹅音乐歌单的时候爪爪打滑了…稍后再试试嘛~")]))
+            return
+        songs = detail.get("songlist") or []
+        if not songs:
+            await event.send(MessageChain([Plain(
+                f"呜喵…企鹅音乐歌单「{playlist_id}」里空空的，没有能叼的歌喵… (=;ω;=)"
+            )]))
+            return
+        name = detail.get("name") or str(playlist_id)
+        await self._enter_download_tracks(
+            event, songs, f"企鹅音乐歌单「{name}」", platform="qq"
+        )
+
+    async def _show_qq_download_artists(self, event: AstrMessageEvent, keyword: str):
+        try:
+            artists = await self.qq_api.search_artists(keyword, self._search_limit())
+        except Exception as e:
+            logger.error(f"猫猫播放器: QQ search artists error: {e!s}")
+            await event.send(MessageChain([Plain("呜喵…本喵在企鹅音乐没闻到歌手…稍后再试一次嘛~")]))
+            return
+        if not artists:
+            await event.send(MessageChain([Plain(f"呜喵…本喵没闻到企鹅音乐里的「{keyword}」这位歌手喵… (=;ω;=)")]))
+            return
+        self._track_user_message(event)
+        lines = [f"闻着味儿找到 {len(artists)} 位企鹅音乐歌手喵！主人要把谁家的歌抱回家？"]
+        for i, ar in enumerate(artists, 1):
+            name = ar.get("name", "")
+            alias = " / ".join(ar.get("alias") or [])
+            music_size = ar.get("musicSize", 0)
+            alias_str = f"（{alias}）" if alias else ""
+            size_str = f"（{music_size} 首）" if music_size else ""
+            lines.append(f"  {i}. {name}{alias_str} {size_str}".rstrip())
+        lines.append("\n回复 * 本喵就收爪停下喵~")
+        msg_id = await self._send_download_msg(event, MessageChain([Plain("\n".join(lines))]))
+        session_id = event.get_session_id()
+        self.waiting_users[session_id] = {
+            "stage": "qqdl_artist",
+            "artists": artists,
+            "expire": time.time() + DOWNLOAD_IDLE_SECONDS,
+            "busy": False,
+            "msg_id": msg_id,
+            "_event": event,
+        }
+        self._start_download_timer(session_id)
+
+    async def _show_qq_download_songs(self, event: AstrMessageEvent, keyword: str):
+        try:
+            songs = await self.qq_api.search_songs(keyword, self._search_limit())
+        except Exception as e:
+            logger.error(f"猫猫播放器: QQ search songs error: {e!s}")
+            await event.send(MessageChain([Plain("呜喵…本喵在企鹅音乐没刨到歌曲…稍后再试一次嘛~")]))
+            return
+        if not songs:
+            await event.send(MessageChain([Plain(f"呜喵…本喵没刨到企鹅音乐里「{keyword}」相关的歌喵… (=;ω;=)")]))
+            return
+        await self._enter_download_tracks(
+            event, songs, f"企鹅音乐「{keyword}」的歌，本喵刨出来了", platform="qq"
+        )
+
+    async def _start_qq_download_artist_tracks(self, event: AstrMessageEvent, artist: Dict[str, Any]):
+        artist_id = artist.get("mid") or artist.get("id")
+        artist_name = artist.get("name", "")
+        try:
+            songs = await self.qq_api.get_artist_top_songs(artist_id, self._search_limit())
+        except Exception as e:
+            logger.error(f"猫猫播放器: QQ artist top songs error: {e!s}")
+            await event.send(MessageChain([Plain("呜喵…本喵去企鹅音乐叼热门歌曲的路上滑了一跤…再试一次好不好嘛~")]))
+            return
+        if not songs:
+            await event.send(MessageChain([Plain(f"呜喵…企鹅音乐里「{artist_name}」还没把歌唱给本喵听过喵… (=;ω;=)")]))
+            return
+        await self._enter_download_tracks(
+            event, songs, f"企鹅音乐「{artist_name}」的拿手好歌", platform="qq"
+        )
+
     async def _start_download_artist_tracks(self, event: AstrMessageEvent, artist: Dict[str, Any]):
         artist_id = artist.get("id")
         artist_name = artist.get("name", "")
@@ -3452,13 +3696,15 @@ class Main(star.Star):
             return
         await self._enter_download_tracks(event, songs, f"「{artist_name}」的拿手好歌")
 
-    async def _enter_download_tracks(self, event: AstrMessageEvent, tracks: List[Dict[str, Any]], title: str):
+    async def _enter_download_tracks(self, event: AstrMessageEvent, tracks: List[Dict[str, Any]],
+                                     title: str, platform: str = "netease"):
         session_id = event.get_session_id()
         self._track_user_message(event)
         self.waiting_users[session_id] = {
             "stage": "track",
             "items": tracks,
             "title": title,
+            "platform": platform,
             "page": 1,
             "expire": time.time() + DOWNLOAD_IDLE_SECONDS,
             "busy": False,
@@ -3536,6 +3782,7 @@ class Main(star.Star):
             "stage": "track",
             "items": tracks,
             "title": f"歌单「{playlist_name}」",
+            "platform": "netease",
             "page": 1,
             "expire": time.time() + DOWNLOAD_IDLE_SECONDS,
             "busy": False,
@@ -3585,39 +3832,28 @@ class Main(star.Star):
         self._ttml_cache[song_id] = ""
         return ""
 
-    async def _fetch_qq_lyrics_for_embedding(
-        self, song_details: Optional[Dict[str, Any]], duration_ms: int
-    ) -> str:
-        """在前两个来源都不完整时，从 QQ 音乐补逐字歌词。"""
-        if not song_details:
-            return ""
-        title = str(song_details.get("name") or "").strip()
-        if not title:
-            return ""
-        artists = self._song_artist_list(song_details)
-        album = self._song_album(song_details)
-        if album == "未知专辑":
-            album = ""
+    async def _fetch_qq_lyrics_for_embedding_song(self, mid: str) -> str:
+        """获取 QQ 音乐歌词（原文 + 翻译），失败返回空字符串。"""
         try:
-            best = await self.qqmusic.find_best_song(
-                title, artists, album, int(duration_ms or 0)
-            )
-            if not best:
-                return ""
-            qrc_text, trans = await self.qqmusic.fetch_lyrics(best)
+            data = await self.qq_api.get_lyrics(str(mid))
         except Exception as e:
-            logger.warning(f"Netease Music plugin: QQ Music lyric failed: {e!s}")
+            logger.warning(f"猫猫播放器: QQ get lyrics failed: {e!s}")
             return ""
-        if not qrc_text:
+        original = str((data or {}).get("lyric") or "").strip()
+        translation = str((data or {}).get("trans") or "").strip()
+        if not original:
+            original = translation
+            translation = ""
+        if not original:
             return ""
-        merged = _build_enhanced_lrc_from_qrc(qrc_text, trans)
-        if not merged:
-            merged = _merge_lrc_lyrics(qrc_text, trans)
-        if merged:
-            logger.info(
-                "Netease Music plugin: used QQ Music lyric fallback "
-                f"(song_id={song_details.get('id')}, qq={best.get('title')})"
-            )
+        if _QRC_LINE_RE.search(original):
+            merged = _build_enhanced_lrc_from_qrc(original, translation)
+        else:
+            merged = _merge_lrc_lyrics(original, translation)
+        merged = merged.replace("\x00", "").strip()
+        merged = _drop_empty_lrc_lines(merged)
+        if len(merged) > 60000:
+            merged = merged[:60000]
         return merged
 
     async def _fetch_lyrics_for_embedding(
@@ -3681,28 +3917,23 @@ class Main(star.Star):
             if _lyric_is_complete(amll_word, duration_ms, require_words=True):
                 merged = amll_word
             else:
-                qq_lyrics = await self._fetch_qq_lyrics_for_embedding(
-                    song_details, duration_ms
-                )
-                if _lyric_is_complete(qq_lyrics, duration_ms, require_words=True):
-                    merged = qq_lyrics
+                candidates = [
+                    text for text in (
+                        netease_word, amll_word, netease_line
+                    ) if text
+                ]
+                if candidates:
+                    merged = max(
+                        candidates,
+                        key=lambda text: _lyric_quality(text, duration_ms),
+                    )
                 else:
-                    candidates = [
-                        text for text in (
-                            qq_lyrics, netease_word, amll_word, netease_line
-                        ) if text
-                    ]
-                    if candidates:
-                        merged = max(
-                            candidates,
-                            key=lambda text: _lyric_quality(text, duration_ms),
-                        )
-                    else:
-                        merged = translation
+                    merged = translation
         if not merged:
             return ""
 
         merged = merged.replace("\x00", "").strip()
+        merged = _drop_empty_lrc_lines(merged)
         # 逐字歌词比普通 LRC 长得多；MP3 走 USLT 帧，不受命令行长度限制。
         if len(merged) > 60000:
             merged = merged[:60000]
@@ -3712,6 +3943,7 @@ class Main(star.Star):
                           cover_path: Optional[str], ext: str, lyrics: str = "") -> bool:
         if not self._ffmpeg_path:
             return False
+        lyrics = _drop_empty_lrc_lines(lyrics) if lyrics else ""
 
         # ffmpeg 7.x 的 -metadata lyrics 在 MP3 中会写成 TXXX(USLT)，
         # 播放器不识别；MP3 改为 ffmpeg 处理完后直接写标准 USLT 帧。
@@ -3864,67 +4096,112 @@ class Main(star.Star):
                 except Exception:
                     pass
 
-    async def download_selected_track(self, event: AstrMessageEvent, tracks: List[Dict[str, Any]], num: int):
+    async def download_selected_track(self, event: AstrMessageEvent, tracks: List[Dict[str, Any]],
+                                      num: int, platform: str = "netease"):
         if not (1 <= num <= len(tracks)):
             await self._send_download_msg(event, MessageChain([Plain(f"喵？列表里没有第 {num} 首喵…主人再对对编号嘛？ (｀ω´)")]))
             return
 
         selected = tracks[num - 1]
-        song_id = selected.get("id")
+        platform = platform if platform in PLATFORM_NAMES else "netease"
+        song_id = selected.get("id") or selected.get("mid")
         if not song_id:
             await self._send_download_msg(event, MessageChain([Plain("呜喵…这首歌没有ID，本喵叼不动它喵… (=;ω;=)")]))
             return
 
         temp_original: Optional[str] = None
         temp_cover: Optional[str] = None
+        download_referer = "https://music.163.com/"
         try:
-            song_details = await self.api.get_song_details(
-                song_id, self.config.get("cookie", "")
-            )
-            if not song_details:
-                # 部分 API 部署在未登录时 song/detail 会返回空列表，
-                # 这里退回列表项自带的元数据，保证还能继续取播放链接
-                logger.warning(
-                    "Netease Music plugin: song detail empty, fallback to list item "
-                    f"(id={song_id})"
+            if platform == "qq":
+                try:
+                    detail = await self.qq_api.get_song_details(str(song_id))
+                    song_details = dict(selected) if isinstance(selected, dict) else {}
+                    if detail:
+                        for key, value in detail.items():
+                            if value not in (None, "", [], {}):
+                                song_details[key] = value
+                except Exception as e:
+                    logger.warning(f"猫猫播放器: QQ song detail error: {e!s}")
+                    song_details = dict(selected) if isinstance(selected, dict) else {}
+                media_mid = (
+                    selected.get("media_mid")
+                    or song_details.get("media_mid")
+                    or str(song_id)
                 )
-                song_details = selected if isinstance(selected, dict) else {}
+                try:
+                    audio_info = await self.qq_api.get_audio_url(
+                        str(song_id), media_mid, self._qq_quality()
+                    )
+                except Exception as e:
+                    logger.warning(f"猫猫播放器: QQ get_audio_url error: {e!s}")
+                    audio_info = {}
+                if not audio_info or not audio_info.get("url"):
+                    hint = _qq_unavailable_hint(audio_info or {})
+                    logger.warning(
+                        f"猫猫播放器: no QQ audio for song {song_id}: {hint} "
+                        f"(info={audio_info}, logged_in={self.qq_api.is_logged_in()})"
+                    )
+                    await self._send_download_msg(event, MessageChain([Plain(
+                        f"喵~ 第 {num} 首暂时叼不到链接…\n"
+                        f"（{hint}）\n"
+                        "本喵先跳过它啦~"
+                    )]))
+                    return
+                audio_url = audio_info["url"]
+                download_referer = "https://y.qq.com/"
+            else:
+                song_details = await self.api.get_song_details(
+                    song_id, self.config.get("cookie", "")
+                )
+                if not song_details:
+                    logger.warning(
+                        "Netease Music plugin: song detail empty, fallback to list item "
+                        f"(id={song_id})"
+                    )
+                    song_details = selected if isinstance(selected, dict) else {}
 
-            try:
-                audio_info = await self.api.get_audio_url(
-                    song_id, "standard", self.config.get("cookie", "")
-                )
-            except Exception as e:
-                logger.warning(f"Netease Music plugin: get_audio_url error: {e!s}")
-                audio_info = None
-            if not audio_info or not audio_info.get("url"):
-                hint = _audio_unavailable_hint(audio_info or {})
-                logger.warning(
-                    f"Netease Music plugin: no audio for song {song_id}: {hint} "
-                    f"(info={audio_info}, has_cookie={bool(self.config.get('cookie'))})"
-                )
-                await self._send_download_msg(event, MessageChain([Plain(
-                    f"喵~ 第 {num} 首暂时叼不到链接…\n"
-                    f"（{hint}）\n"
-                    "本喵先跳过它啦~"
-                )]))
-                return
+                try:
+                    audio_info = await self.api.get_audio_url(
+                        song_id, "standard", self.config.get("cookie", "")
+                    )
+                except Exception as e:
+                    logger.warning(f"Netease Music plugin: get_audio_url error: {e!s}")
+                    audio_info = None
+                if not audio_info or not audio_info.get("url"):
+                    hint = _audio_unavailable_hint(audio_info or {})
+                    logger.warning(
+                        f"Netease Music plugin: no audio for song {song_id}: {hint} "
+                        f"(info={audio_info}, has_cookie={bool(self.config.get('cookie'))})"
+                    )
+                    await self._send_download_msg(event, MessageChain([Plain(
+                        f"喵~ 第 {num} 首暂时叼不到链接…\n"
+                        f"（{hint}）\n"
+                        "本喵先跳过它啦~"
+                    )]))
+                    return
+                audio_url = audio_info["url"]
 
-            audio_url = audio_info["url"]
             title = song_details.get("name") or f"第 {num} 首"
-            artists = self._song_artists(song_details) or "未知歌手"
+            artists = self._primary_artist(song_details) or "未知歌手"
             album = self._song_album(song_details)
             cover_url = (
                 song_details.get("al") or song_details.get("album") or {}
             ).get("picUrl", "")
             ext = os.path.splitext(urllib.parse.urlparse(audio_url).path)[1] or ".mp3"
+            if platform == "qq" and ext == ".mp3":
+                file_ext = os.path.splitext(str(audio_info.get("filename") or ""))[1]
+                if file_ext:
+                    ext = file_ext
             temp_original = self._temp_path(f"{song_id}_{int(time.time())}{ext}")
 
             await self._send_download_msg(event, MessageChain([Plain(
                 f"正在下载第 {num} 首：{title}\n请稍等一下喵~"
             )]))
 
-            download_ok = await self.api.download_audio(audio_url, temp_original)
+            download_ok = await self.api.download_audio(
+                audio_url, temp_original, referer=download_referer
+            )
             if not download_ok:
                 await self._send_download_msg(event, MessageChain([Plain(
                     f"呜喵…第 {num} 首搬运失败了…是不是网线被别的猫咬了呀？ (=;ω;=)"
@@ -3946,9 +4223,12 @@ class Main(star.Star):
                     logger.warning(f"Netease Music plugin: cover download failed: {e!s}")
                     temp_cover = None
 
-            lyrics = await self._fetch_lyrics_for_embedding(
-                song_id, song_details
-            )
+            if platform == "qq":
+                lyrics = await self._fetch_qq_lyrics_for_embedding_song(str(song_id))
+            else:
+                lyrics = await self._fetch_lyrics_for_embedding(
+                    song_id, song_details
+                )
             tagged = await self._embed_tags(
                 temp_original, title, artists, album, temp_cover, ext, lyrics
             )
@@ -4101,7 +4381,7 @@ class Main(star.Star):
                 )
                 try:
                     audio_info = await self.qq_api.get_audio_url(
-                        str(song_id), media_mid
+                        str(song_id), media_mid, self._qq_quality()
                     )
                 except Exception as e:
                     logger.warning(f"Netease Music plugin: QQ get_audio_url error: {e!s}")
@@ -4164,12 +4444,13 @@ class Main(star.Star):
                 audio_level = audio_info.get("level", self.config.get("quality", ""))
 
             title = song_details.get("name") or title_guess
-            artists = self._song_artists(song_details) or "未知歌手"
+            display_artists = self._song_artists(song_details) or "未知歌手"
+            artists = self._primary_artist(song_details) or display_artists
             album = self._song_album(song_details)
             cover_url = (song_details.get("al") or song_details.get("album") or {}).get("picUrl", "")
             duration_ms = self._song_duration(song_details)
             dur_str = f"{duration_ms // 60000}:{(duration_ms % 60000) // 1000:02d}"
-            display = f"{title} - {artists}".rstrip(" -")
+            display = f"{title} - {display_artists}".rstrip(" -")
 
             ext = os.path.splitext(urllib.parse.urlparse(audio_url).path)[1] or ".mp3"
             if platform == "qq" and ext == ".mp3":
@@ -4246,7 +4527,7 @@ class Main(star.Star):
                         voice_note = "（语音没磨好，只有文件喵）"
 
             info_msg_id = await self._send_song_with_cover(
-                event, num, title, artists, album, dur_str, cover_url,
+                event, num, title, display_artists, album, dur_str, cover_url,
                 audio_level
             )
             recall_mids.append(info_msg_id)
