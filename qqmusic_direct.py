@@ -1295,7 +1295,7 @@ class QQMusicDirectAPI:
             merged["seq"] = jar._next_seq()
             jar._cookies.append(merged)
         logger.info(
-            f"ChatGPT: QQ check_sig ok (uin={uin}, cookies={len(check_jar._cookies)})"
+            f"猫猫播放器: QQ check_sig ok (uin={uin}, cookies={len(check_jar._cookies)})"
         )
 
         # ② authorize：只带 check_sig 返回的 Cookie，不跟随 302，从 Location 取 code
@@ -1345,7 +1345,7 @@ class QQMusicDirectAPI:
             snippet = (location or body_text).replace("\n", " ")[:120]
             raise QQMusicError(f"QQ 音乐授权未拿到 code: HTTP {status} {snippet}")
         code = match.group(1)
-        logger.info(f"ChatGPT: QQ authorize ok (code_len={len(code)})")
+        logger.info(f"猫猫播放器: QQ authorize ok (code_len={len(code)})")
 
         # ③ musicu 换 qm_keyst（QQ 登录用 QQConnectLogin.LoginServer/QQLogin）
         # 参考 qplayer：comm 只需要 tmeLoginType / 字符集；用 req_0 发起。

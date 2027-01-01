@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="logo.png" alt="ChatGPT" width="160">
+<img src="logo.png" alt="猫猫播放器" width="160">
 
-# ChatGPT
+# 🐱 猫猫播放器
 
 **把想听的歌，交给一只会叼歌的猫娘。网易云 & 企鹅音乐双平台点歌。**
 
@@ -52,7 +52,7 @@
 
 ```text
 插件目录：astrbot_plugin_163music
-显示名称：ChatGPT
+显示名称：猫猫播放器
 ```
 
 ### 2. 配置（可选）

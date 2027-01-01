@@ -2589,7 +2589,7 @@ class Main(star.Star):
     async def help_handler(self, event: AstrMessageEvent):
         self._disable_llm(event)
         help_text = (
-            "喵~ 主人欢迎回来！这里是ChatGPT (=^･ω･^=)\n"
+            "喵~ 主人欢迎回来！这里是猫猫播放器 (=^･ω･^=)\n"
             "================================\n"
             "\n"
             "【点歌】\n"
@@ -2704,7 +2704,7 @@ class Main(star.Star):
         raw = re.sub(r"^[/!！]?QQ下载\s*", "", raw).strip()
         if not raw:
             raw = (keyword or "").strip()
-        logger.info(f"ChatGPT: /QQ下载, raw={raw!r}")
+        logger.info(f"猫猫播放器: /QQ下载, raw={raw!r}")
         if not raw:
             await event.send(MessageChain([Plain(
                 "喵~ 企鹅音乐下载需要歌名或歌手名喵！\n"
@@ -2828,7 +2828,7 @@ class Main(star.Star):
             key = await self.api.qr_key()
             qrimg = await self.api.qr_create(key) if key else None
         except Exception as e:
-            logger.error(f"ChatGPT: QR error: {e!s}")
+            logger.error(f"猫猫播放器: QR error: {e!s}")
             await event.send(MessageChain([Plain("呜喵…本喵没能画好二维码…再试一次好不好嘛？ (=;ω;=)")]))
             return
         if not key or not qrimg:
@@ -2853,7 +2853,7 @@ class Main(star.Star):
         try:
             qrsig, b64 = await self.qq_api.qr_create()
         except Exception as e:
-            logger.error(f"ChatGPT: QQ QR error: {e!s}")
+            logger.error(f"猫猫播放器: QQ QR error: {e!s}")
             await event.send(MessageChain([Plain("呜喵…企鹅音乐的二维码没画出来…稍后再试一次好不好嘛？ (=;ω;=)")]))
             return
         await event.send(MessageChain([
@@ -2874,7 +2874,7 @@ class Main(star.Star):
                 try:
                     res = await self.qq_api.qr_check(qrsig)
                 except Exception as e:
-                    logger.warning(f"ChatGPT: QQ qr_check error: {e!s}")
+                    logger.warning(f"猫猫播放器: QQ qr_check error: {e!s}")
                     continue
                 code = res.get("code")
                 if code == 66:
@@ -2901,7 +2901,7 @@ class Main(star.Star):
                     except Exception as e:
                         last_err = e
                         logger.error(
-                            f"ChatGPT: QQ credential exchange error: {e!s}"
+                            f"猫猫播放器: QQ credential exchange error: {e!s}"
                         )
                     if not cred:
                         reason = str(last_err)[:80] if last_err else "未知原因"
@@ -2938,7 +2938,7 @@ class Main(star.Star):
         except asyncio.CancelledError:
             pass
         except Exception as e:
-            logger.error(f"ChatGPT: QQ QR polling error: {e!s}")
+            logger.error(f"猫猫播放器: QQ QR polling error: {e!s}")
 
     @filter.command("logins")
     async def login_status_handler(self, event: AstrMessageEvent):
@@ -2979,7 +2979,7 @@ class Main(star.Star):
                 else:
                     lines.append("【网易云】项圈松了，登录已失效喵…")
             except Exception as e:
-                logger.error(f"ChatGPT: login status error: {e!s}")
+                logger.error(f"猫猫播放器: login status error: {e!s}")
                 lines.append("【网易云】检查登录状态失败喵…")
         else:
             lines.append("【网易云】未登录喵…用 /login 选 1 扫码吧~")
@@ -3606,7 +3606,7 @@ class Main(star.Star):
                 playlist_id, self._max_fetch()
             )
         except Exception as e:
-            logger.error(f"ChatGPT: QQ playlist detail error: {e!s}")
+            logger.error(f"猫猫播放器: QQ playlist detail error: {e!s}")
             await event.send(MessageChain([Plain("呜喵…本喵翻企鹅音乐歌单的时候爪爪打滑了…稍后再试试嘛~")]))
             return
         songs = detail.get("songlist") or []
@@ -3624,7 +3624,7 @@ class Main(star.Star):
         try:
             artists = await self.qq_api.search_artists(keyword, self._search_limit())
         except Exception as e:
-            logger.error(f"ChatGPT: QQ search artists error: {e!s}")
+            logger.error(f"猫猫播放器: QQ search artists error: {e!s}")
             await event.send(MessageChain([Plain("呜喵…本喵在企鹅音乐没闻到歌手…稍后再试一次嘛~")]))
             return
         if not artists:
@@ -3656,7 +3656,7 @@ class Main(star.Star):
         try:
             songs = await self.qq_api.search_songs(keyword, self._search_limit())
         except Exception as e:
-            logger.error(f"ChatGPT: QQ search songs error: {e!s}")
+            logger.error(f"猫猫播放器: QQ search songs error: {e!s}")
             await event.send(MessageChain([Plain("呜喵…本喵在企鹅音乐没刨到歌曲…稍后再试一次嘛~")]))
             return
         if not songs:
@@ -3672,7 +3672,7 @@ class Main(star.Star):
         try:
             songs = await self.qq_api.get_artist_top_songs(artist_id, self._search_limit())
         except Exception as e:
-            logger.error(f"ChatGPT: QQ artist top songs error: {e!s}")
+            logger.error(f"猫猫播放器: QQ artist top songs error: {e!s}")
             await event.send(MessageChain([Plain("呜喵…本喵去企鹅音乐叼热门歌曲的路上滑了一跤…再试一次好不好嘛~")]))
             return
         if not songs:
@@ -3837,7 +3837,7 @@ class Main(star.Star):
         try:
             data = await self.qq_api.get_lyrics(str(mid))
         except Exception as e:
-            logger.warning(f"ChatGPT: QQ get lyrics failed: {e!s}")
+            logger.warning(f"猫猫播放器: QQ get lyrics failed: {e!s}")
             return ""
         original = str((data or {}).get("lyric") or "").strip()
         translation = str((data or {}).get("trans") or "").strip()
@@ -4122,7 +4122,7 @@ class Main(star.Star):
                             if value not in (None, "", [], {}):
                                 song_details[key] = value
                 except Exception as e:
-                    logger.warning(f"ChatGPT: QQ song detail error: {e!s}")
+                    logger.warning(f"猫猫播放器: QQ song detail error: {e!s}")
                     song_details = dict(selected) if isinstance(selected, dict) else {}
                 media_mid = (
                     selected.get("media_mid")
@@ -4135,12 +4135,12 @@ class Main(star.Star):
                         str(song_id), media_mid, "standard"
                     )
                 except Exception as e:
-                    logger.warning(f"ChatGPT: QQ get_audio_url error: {e!s}")
+                    logger.warning(f"猫猫播放器: QQ get_audio_url error: {e!s}")
                     audio_info = {}
                 if not audio_info or not audio_info.get("url"):
                     hint = _qq_unavailable_hint(audio_info or {})
                     logger.warning(
-                        f"ChatGPT: no QQ audio for song {song_id}: {hint} "
+                        f"猫猫播放器: no QQ audio for song {song_id}: {hint} "
                         f"(info={audio_info}, logged_in={self.qq_api.is_logged_in()})"
                     )
                     await self._send_download_msg(event, MessageChain([Plain(
