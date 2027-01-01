@@ -4130,8 +4130,9 @@ class Main(star.Star):
                     or str(song_id)
                 )
                 try:
+                    # QQ 下载固定使用普通音质（standard），不按点歌音质配置
                     audio_info = await self.qq_api.get_audio_url(
-                        str(song_id), media_mid, self._qq_quality()
+                        str(song_id), media_mid, "standard"
                     )
                 except Exception as e:
                     logger.warning(f"猫猫播放器: QQ get_audio_url error: {e!s}")

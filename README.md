@@ -180,7 +180,7 @@ SVIP 可用全部音质；普通 VIP 会剔除母带与杜比；无 VIP 时回�
 | `use_internal` | bool | `true` | 使用内置网易云协议直连，无需外部 API |
 | `api_url` | string | `http://127.0.0.1:3000` | 关闭内置直连后使用的备用 API 地址 |
 | `quality` | string | `jymaster` | 网易云点歌优先音质 |
-| `qq_quality` | string | `master` | QQ 音乐优先音质（master / hires / lossless / high / standard），失败自动逐个降级 |
+| `qq_quality` | string | `master` | QQ 音乐点歌优先音质（master / hires / lossless / high / standard），失败自动逐个降级；`/QQ下载` 固定普通音质 standard |
 | `search_limit` | int | `30` | 搜索抓取数量，实际不低于 `page_size × 3` |
 | `page_size` | int | `10` | 列表每页显示数量 |
 | `max_fetch_songs` | int | `1000` | 歌单最大抓取数，上限 1000 |
