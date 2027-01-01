@@ -2593,10 +2593,9 @@ class Main(star.Star):
             "================================\n"
             "\n"
             "【点歌】\n"
-            "  /点歌 <关键词>\n"
-            "  /163music <关键词>\n"
-            "  /QQmusic <关键词>   直接用企鹅音乐（QQ音乐）找歌\n"
-            "  /点歌 后会先选平台：1 网易云 / 2 企鹅音乐\n"
+            "  /点歌 <关键词>       先选平台：1 网易云 / 2 企鹅音乐\n"
+            "  /163music <关键词>   直接用网易云音乐找歌\n"
+            "  /QQmusic <关键词>    直接用企鹅音乐（QQ音乐）找歌\n"
             "  例：/点歌 Lemon\n"
             "  例：/QQmusic 晴天\n"
             "  说个歌名或歌手名，本喵竖起耳朵就去叼喵~\n"
@@ -2642,7 +2641,8 @@ class Main(star.Star):
 
     @filter.command("163music")
     async def cmd_handler(self, event: AstrMessageEvent, keyword: str = ""):
-        await self._handle_music_request(event, keyword)
+        # /163music 固定使用网易云，不询问平台
+        await self._handle_music_request(event, keyword, platform="netease")
 
     @filter.command("点歌")
     async def diange_handler(self, event: AstrMessageEvent, keyword: str = ""):
@@ -2656,25 +2656,33 @@ class Main(star.Star):
     async def qqmusic_lower_handler(self, event: AstrMessageEvent, keyword: str = ""):
         await self._handle_qq_music_request(event, keyword)
 
-    async def _handle_music_request(self, event: AstrMessageEvent, keyword: str = ""):
+    async def _handle_music_request(
+        self, event: AstrMessageEvent, keyword: str = "",
+        platform: Optional[str] = None,
+    ):
         self._disable_llm(event)
         session_id = event.get_session_id()
         self._stop_song_timer(session_id)
         self._stop_download_timer(session_id)
         await self._switch_list_cleanup(event, session_id)
-        logger.info(f"Netease Music plugin: music request, keyword={keyword!r}")
+        logger.info(
+            f"Netease Music plugin: music request, keyword={keyword!r}, "
+            f"platform={platform!r}"
+        )
         if not keyword.strip():
             await event.send(MessageChain([Plain(
                 "喵呜~ 主人想让本喵放什么歌呀？\n"
                 "本喵歪着头等主人开口呢，比如：\n"
-                "  /点歌 Lemon\n"
-                "  /163music Lemon\n"
-                "  /QQmusic Lemon\n"
-                "选好歌后还能选平台：1 网易云 / 2 企鹅音乐\n"
+                "  /点歌 Lemon          （可选平台）\n"
+                "  /163music Lemon      （直接用网易云）\n"
+                "  /QQmusic Lemon       （直接用企鹅音乐）\n"
                 "只要说出口，立刻叼回来给主人喵！ (=ΦωΦ=)"
             )]))
             return
-        await self.ask_platform(event, keyword.strip())
+        if platform:
+            await self.ask_search_type(event, keyword.strip(), platform)
+        else:
+            await self.ask_platform(event, keyword.strip())
 
     async def _handle_qq_music_request(self, event: AstrMessageEvent, keyword: str = ""):
         self._disable_llm(event)
