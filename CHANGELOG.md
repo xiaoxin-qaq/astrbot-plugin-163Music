@@ -3,6 +3,12 @@
 > 本项目采用 **MIT + No Capture License (MITNC-1.1)**，详见根目录 [LICENSE](LICENSE)。
 > 该许可属于 source-available 许可，并非 OSI 认证的开源许可证。
 
+## [2.1.7]
+
+### 变更
+- 插件显示名称改为 `ChatGPT`
+- 更换新的插件头像
+
 ## [2.1.6]
 
 ### 调整
